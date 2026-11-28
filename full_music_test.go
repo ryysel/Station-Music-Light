@@ -192,3 +192,30 @@ func TestSkipCancelsPreparation(t *testing.T) {
 		t.Fatalf("skip failed to cancel just the old recording: %v, parent: %v", err, ctx.Err())
 	}
 }
+
+// A user may skip after the plugin submitted its pause but before the native
+// directive has acknowledged it. Its later empty state is not ours to claim.
+func TestInterruptDuringNativePause(t *testing.T) {
+	track := musicTrack{state: "active", id: "42"}
+	current := track
+	var interrupts atomic.Uint64
+	p := fullPlayer{
+		func() musicTrack { return current },
+		func(_ context.Context, word string, allowed func() bool) error {
+			if word != "пауза" || !allowed() {
+				t.Fatalf("unexpected command: %s", word)
+			}
+			interrupts.Add(1)
+			current = musicTrack{state: "empty"}
+			return nil
+		}, new(nativeArtwork), &interrupts,
+	}
+	var played atomic.Bool
+	err := p.takeOver(context.Background(), track, func() bool { return true }, func(context.Context) error {
+		played.Store(true)
+		return nil
+	})
+	if err != nil || played.Load() {
+		t.Fatalf("claimed audio after user interruption: played=%v err=%v", played.Load(), err)
+	}
+}

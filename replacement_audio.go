@@ -191,6 +191,9 @@ func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (
 	var count pcmCount
 	player := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
 	player.Stdin = io.TeeReader(d.pcm, &count)
+	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
+	// bounded kill fallback for an unresponsive player.
+	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }
 	player.WaitDelay = 2 * time.Second
 	start := time.Now()
 	if err := player.Run(); err != nil {

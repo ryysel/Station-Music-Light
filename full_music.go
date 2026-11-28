@@ -11,30 +11,34 @@ import (
 	"time"
 )
 
-func stopPhrase(text string) bool {
+func playbackIntent(text string) string {
 	text = strings.Trim(strings.ToLower(strings.TrimSpace(text)), ".,!?")
 	text = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "алиса,"), "алиса "))
 	switch text {
 	case "стоп", "пауза", "на паузу", "останови музыку", "выключи музыку", "поставь на паузу":
-		return true
+		return "stop"
+	case "дальше", "следующий трек", "следующая песня", "следующую песню":
+		return "next"
+	case "громче", "тише":
+		return "volume"
 	}
-	return false
+	return ""
 }
 
 type fullPlayer struct {
-	state   func() musicTrack
-	command func(context.Context, string, func() bool) error
-	art     *nativeArtwork
-	stops   *atomic.Uint64
+	state      func() musicTrack
+	command    func(context.Context, string, func() bool) error
+	art        *nativeArtwork
+	interrupts *atomic.Uint64
 }
 
-func runFullMusic(ctx context.Context, art *nativeArtwork, stops *atomic.Uint64) {
+func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64) {
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var store indexStore
 	done := make(chan struct{})
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
-	p := fullPlayer{nativeTrack, quasarText, art, stops}
+	p := fullPlayer{nativeTrack, quasarText, art, interrupts}
 	last := p.state().id
 	for waitFor(ctx, 250*time.Millisecond) {
 		t := p.state()
@@ -65,7 +69,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
 	observed := time.Now()
-	stops := p.stops.Load()
+	generation := p.interrupts.Load()
 	index, err := store.update(ctx, c)
 	if err != nil {
 		return nil
@@ -83,7 +87,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer close(watchDone)
 		for waitFor(watch, 250*time.Millisecond) {
 			current := p.state()
-			if p.stops.Load() != stops || (current.state != "unknown" && current.id != t.id) {
+			if p.interrupts.Load() != generation || (current.state != "unknown" && current.id != t.id) {
 				cancel()
 				return
 			}
@@ -140,7 +144,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	valid := func() bool {
 		latest := store.current.Load()
-		return latest != nil && (*latest)[t.id] == rec && p.stops.Load() == stops
+		return latest != nil && (*latest)[t.id] == rec && p.interrupts.Load() == generation
 	}
 	if !valid() || p.state().id != t.id {
 		return nil
@@ -166,6 +170,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 }
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {
+	generation := p.interrupts.Load()
 	selected := func() bool { return valid() && p.state().id == t.id }
 	if err := p.command(ctx, "пауза", selected); err != nil {
 		return err
@@ -173,6 +178,9 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 	deadline := time.Now().Add(5 * time.Second)
 	stable := 0
 	for stable < 2 {
+		if p.interrupts.Load() != generation {
+			return nil
+		}
 		s := p.state()
 		switch {
 		case s.quiet():
@@ -192,8 +200,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 			return ctx.Err()
 		}
 	}
-	epoch := p.stops.Load()
-	quiet := func() bool { return ctx.Err() == nil && p.stops.Load() == epoch && p.state().quiet() }
+	quiet := func() bool { return ctx.Err() == nil && p.interrupts.Load() == generation && p.state().quiet() }
 	if !quiet() {
 		return nil
 	}

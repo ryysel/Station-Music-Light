@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -55,17 +56,27 @@ func (l luna) request(ctx context.Context, method, path string, body, out any) e
 	return err
 }
 
-func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, stops *atomic.Uint64) {
+func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interrupts *atomic.Uint64, art *nativeArtwork) {
 	for ctx.Err() == nil {
 		var e struct {
 			Phase      string `json:"phase"`
+			Source     string `json:"source"`
 			Final      bool   `json:"final"`
 			Initial    bool   `json:"initial_snapshot"`
 			Transcript string `json:"transcript"`
 		}
 		err := l.post(ctx, "/speech/next", struct{}{}, &e)
-		if err == nil && !e.Initial && e.Final && stopPhrase(e.Transcript) {
-			stops.Add(1)
+		if err == nil && !e.Initial && e.Final {
+			intent := playbackIntent(e.Transcript)
+			local := e.Source == "command"
+			if intent != "" && art.replacement.Load() != nil {
+				log.Printf("Full Music: replacement control: action=%s local=%t", intent, local)
+			}
+			// A spotter hit alone does not mean the firmware will start the next
+			// song. Keep playing until a voice request or a new native directive.
+			if intent == "stop" || (intent == "next" && !local) {
+				interrupts.Add(1)
+			}
 		}
 		if err == nil && e.Phase == "idle" {
 			idleUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
@@ -110,12 +121,12 @@ func run(ctx context.Context, l luna) {
 	defer workers.Wait()
 
 	var idleUntil atomic.Int64
-	var stops atomic.Uint64
+	var interrupts atomic.Uint64
 	workers.Add(1)
-	go func() { defer workers.Done(); observeSpeech(ctx, l, &idleUntil, &stops) }()
+	go func() { defer workers.Done(); observeSpeech(ctx, l, &idleUntil, &interrupts, &art) }()
 	if fullMusicEnabled() {
 		workers.Add(1)
-		go func() { defer workers.Done(); runFullMusic(ctx, &art, &stops) }()
+		go func() { defer workers.Done(); runFullMusic(ctx, &art, &interrupts) }()
 	}
 	lights, err := deviceOutput(ctx, l)
 	if err != nil {
