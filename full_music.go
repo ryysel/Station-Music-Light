@@ -208,6 +208,18 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 	result := make(chan error, 1)
 	p.art.replacement.Store(&t)
 	go func() { result <- play(session) }()
+	watch, stopWatch := context.WithCancel(session)
+	watchDone := make(chan struct{})
+	var lastShortNext time.Time
+	started := time.Now()
+	go func() {
+		defer close(watchDone)
+		lastShortNext = p.forwardShortNext(watch, ctx, started, quiet)
+	}()
+	defer func() {
+		stopWatch()
+		<-watchDone
+	}()
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	defer cancel()
@@ -226,7 +238,9 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 			}
 		case err := <-result:
 			p.art.replacement.Store(nil)
-			if !quiet() {
+			stopWatch()
+			<-watchDone
+			if !quiet() || time.Since(lastShortNext) < shortNextSettle {
 				return nil
 			}
 			if err != nil {
