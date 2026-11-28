@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type output struct {
@@ -19,8 +20,15 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 		Model    string
 		Features []string
 	}
-	if err := l.request(ctx, "GET", "/device", nil, &d); err != nil {
-		return output{}, err
+	// Luna autostarts services before the local HTTP listener is always ready.
+	// The audio worker is already running independently of this discovery.
+	for {
+		if err := l.request(ctx, "GET", "/device", nil, &d); err == nil {
+			break
+		}
+		if !waitFor(ctx, time.Second) {
+			return output{}, ctx.Err()
+		}
 	}
 	switch d.Model {
 	case "orion", "pickle", "saturn", "yandexstation", "jbl_link_music":

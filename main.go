@@ -87,6 +87,12 @@ func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
 	if rgb == [3]float64{} {
 		rgb = [3]float64{.22, .22, .27}
 	}
+	// A dark album should keep its hue without disappearing at low band levels.
+	if peak := max(rgb[0], rgb[1], rgb[2]); peak > 0 && peak < 0.60 {
+		for i := range rgb {
+			rgb[i] *= 0.60 / peak
+		}
+	}
 	levels := [3]float64{s.history[0], math.Max(s.history[1], s.history[2]), s.history[3]}
 	out := make([]string, count)
 	for i := range out {
@@ -98,7 +104,7 @@ func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
 	}
 	return out
 }
-func run(ctx context.Context, l luna, lights output, mix playbackMix) {
+func run(ctx context.Context, l luna) {
 	var art nativeArtwork
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -111,15 +117,27 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 		workers.Add(1)
 		go func() { defer workers.Done(); runFullMusic(ctx, &art, &stops) }()
 	}
-	if lights.count == 0 || mix.pcm == "" {
+	lights, err := deviceOutput(ctx, l)
+	if err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "Music Light:", err)
+		}
 		<-ctx.Done()
 		return
+	}
+	if lights.fb != nil {
+		defer lights.fb.Close()
+	}
+	var mix playbackMix
+	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
+		mix, _ = parsePlaybackMix(string(conf))
 	}
 	workers.Add(1)
 	go func() { defer workers.Done(); art.watch(ctx) }()
 	var spectrum spectrum
 	var envelope float64
 	owned := false
+	var lit *musicTrack
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	defer func() {
@@ -132,6 +150,10 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			replacement := art.replacement.Load()
+			if replacement == nil {
+				lit = nil
+			}
 			rgb := art.color.Load()
 			if idleUntil.Load() <= time.Now().UnixNano() {
 				if lights.fb != nil && owned && lights.off(ctx) != nil {
@@ -140,7 +162,10 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 				owned = false
 				continue
 			}
-			if rgb == nil || (art.replacement.Load() == nil && !mix.stockPlayerAlone()) {
+			if rgb == nil && replacement != nil {
+				rgb = &[3]float64{.22, .22, .27}
+			}
+			if rgb == nil || (replacement == nil && (mix.pcm == "" || !mix.stockPlayerAlone())) {
 				if owned {
 					if err := lights.off(ctx); err == nil {
 						owned = false
@@ -148,7 +173,7 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 				}
 				continue
 			}
-			animated := mix.sample(&spectrum, &envelope)
+			animated := mix.pcm != "" && mix.sample(&spectrum, &envelope)
 			if time.Now().UnixNano() >= idleUntil.Load() {
 				if lights.fb != nil && owned && lights.off(ctx) != nil {
 					continue
@@ -158,6 +183,10 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 			}
 			if err := lights.draw(ctx, frame(*rgb, &spectrum, animated, lights.count)); err == nil {
 				owned = true
+				if replacement != nil && replacement != lit && art.color.Load() != nil {
+					lit = replacement
+					fmt.Fprintf(os.Stderr, "Music Light: track %s: cover colors sent to %d LEDs (animated=%t)\n", replacement.id, lights.count, animated)
+				}
 			}
 		}
 	}
@@ -170,24 +199,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Start this plugin through Luna")
 		os.Exit(1)
 	}
-	// Audio is independent of the panel, LED permissions and dmix layout.
-	lights, err := deviceOutput(ctx, l)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Music Light:", err)
-		lights = output{}
-	}
-	if lights.fb != nil {
-		defer lights.fb.Close()
-	}
-	var mix playbackMix
-	if lights.count > 0 {
-		conf, err := os.ReadFile("/etc/asound.conf")
-		if err == nil {
-			mix, err = parsePlaybackMix(string(conf))
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "Music Light: no supported playback mixer")
-		}
-	}
-	run(ctx, l, lights, mix)
+	run(ctx, l)
 }

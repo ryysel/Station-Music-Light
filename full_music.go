@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -64,9 +64,8 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, stops *atomic.Uint64)
 func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack) error {
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
+	observed := time.Now()
 	stops := p.stops.Load()
-	// HTTP requests already have their own client timeout. Start the local
-	// decode budget only after the complete file is on the station.
 	index, err := store.update(ctx, c)
 	if err != nil {
 		return nil
@@ -75,79 +74,94 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if !ok || p.state().id != t.id {
 		return nil
 	}
-	prep, cancelPrep := context.WithCancel(ctx)
-	defer cancelPrep()
-	// A slow verification must not hold up the next selection or pause a
-	// different track. Stop observing before the plugin issues its own pause.
+	lifetime, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watch, stopWatch := context.WithCancel(lifetime)
+	defer stopWatch()
+	watchDone := make(chan struct{})
 	go func() {
-		for waitFor(prep, 250*time.Millisecond) {
+		defer close(watchDone)
+		for waitFor(watch, 250*time.Millisecond) {
 			current := p.state()
 			if p.stops.Load() != stops || (current.state != "unknown" && current.id != t.id) {
-				cancelPrep()
+				cancel()
 				return
 			}
 		}
 	}()
-	f, err := downloadRecording(prep, c, rec)
+	f, err := downloadRecording(lifetime, c, rec)
 	if err != nil {
-		if prep.Err() != nil {
+		if lifetime.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("audio unavailable")
 	}
 	defer f.Close()
-	verify, cancelVerify := context.WithTimeout(prep, 3*time.Minute)
-	defer cancelVerify()
-	useMPG := false
-	expected, err := decodeRecording(verify, f, false, false)
-	if err != nil && verify.Err() == nil {
-		if _, available := exec.LookPath("mpg123"); available == nil {
-			useMPG = true
-			expected, err = decodeRecording(verify, f, false, true)
-		}
+	limit := time.AfterFunc(3*time.Minute, cancel)
+	defer limit.Stop()
+	duration, err := recordingDuration(f)
+	slow := errors.Is(err, errUnsupported)
+	if err != nil && !slow {
+		return err
 	}
-	verifyErr := verify.Err()
-	if prep.Err() != nil {
-		return nil
-	}
-	cancelPrep()
+	d, err := openRecording(lifetime, f)
 	if err != nil {
-		if verifyErr != nil {
-			return fmt.Errorf("replacement verification: %w", verifyErr)
-		}
 		return fmt.Errorf("cannot decode replacement: %w", err)
 	}
-	duration := time.Duration(expected) * time.Second / time.Duration(bytesPerSecond)
+	defer d.close()
+	if slow {
+		duration, err = d.duration()
+		if err != nil {
+			return err
+		}
+		d, err = openRecording(lifetime, f)
+		if err != nil {
+			return err
+		}
+		defer d.close()
+	}
+	if duration < time.Second || duration > 20*time.Minute {
+		return fmt.Errorf("unsupported recording length")
+	}
 	if rec.durationMS > 0 {
 		delta := duration - time.Duration(rec.durationMS)*time.Millisecond
 		if delta < -5*time.Second || delta > 5*time.Second {
 			return fmt.Errorf("catalog duration mismatch")
 		}
 	}
-	if p.stops.Load() != stops || p.state().id != t.id {
+	stopWatch()
+	<-watchDone
+	limit.Stop()
+	if lifetime.Err() != nil {
 		return nil
+	}
+	if latest := p.state(); latest.id == t.id && latest.cover != "" {
+		t.cover = latest.cover
 	}
 	valid := func() bool {
 		latest := store.current.Load()
 		return latest != nil && (*latest)[t.id] == rec && p.stops.Load() == stops
 	}
-	if !valid() {
+	if !valid() || p.state().id != t.id {
 		return nil
 	}
-	return p.takeOver(ctx, t, valid, func(session context.Context) error {
-		log.Printf("Full Music: track %s: native paused; starting verified audio (%d PCM bytes)", t.id, expected)
-		limited, cancel := context.WithTimeout(session, duration+12*time.Second)
-		defer cancel()
-		start := time.Now()
-		n, err := decodeRecording(limited, f, true, useMPG)
-		if err != nil {
-			return err
+	requested := time.Now()
+	beforePause := func() bool { requested = time.Now(); return valid() }
+	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
+		offset, source := handoffPosition(t.id, observed, requested)
+		if offset >= duration {
+			return fmt.Errorf("native position exceeds recording duration")
 		}
-		if n != expected || time.Since(start)+2*time.Second < duration {
-			return fmt.Errorf("incomplete playback")
+		log.Printf("Full Music: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
+		limited, end := context.WithTimeout(session, duration-offset+20*time.Second)
+		defer end()
+		stopDecode := context.AfterFunc(limited, cancel)
+		defer stopDecode()
+		n, err := d.play(limited, offset, duration)
+		if err == nil {
+			log.Printf("Full Music: track %s: replacement finished (%d output bytes)", t.id, n)
 		}
-		log.Printf("Full Music: track %s: replacement finished (%d PCM bytes)", t.id, n)
-		return nil
+		return err
 	})
 }
 

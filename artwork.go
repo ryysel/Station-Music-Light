@@ -65,6 +65,14 @@ func directiveBytes(data []byte, field uint64) []byte {
 
 var musicCoverPath = regexp.MustCompile(`^avatars\.yandex\.net/get-music-content/[0-9]+/[A-Za-z0-9._-]+/%%$`)
 
+func coverAddress(path string) string {
+	path = strings.TrimPrefix(path, "https://")
+	if !musicCoverPath.MatchString(path) {
+		return ""
+	}
+	return "https://" + strings.TrimSuffix(path, "%%") + "100x100"
+}
+
 // Only extract the public track ID and artwork. The rest of a directive can
 // contain stream credentials; never retain or log the envelope.
 type musicTrack struct {
@@ -88,7 +96,8 @@ func parseMusicTrack(data []byte) musicTrack {
 			Art    string `json:"art_image_url"`
 			Glagol struct {
 				Music struct {
-					ID json.RawMessage `json:"id"`
+					ID    json.RawMessage `json:"id"`
+					Cover string          `json:"cover_uri"`
 				} `json:"music_metadata"`
 			} `json:"glagol_metadata"`
 		} `json:"metadata"`
@@ -104,8 +113,9 @@ func parseMusicTrack(data []byte) musicTrack {
 		return musicTrack{state: "paused"}
 	}
 	t := musicTrack{state: "active"}
-	if musicCoverPath.MatchString(d.Metadata.Art) {
-		t.cover = "https://" + strings.TrimSuffix(d.Metadata.Art, "%%") + "100x100"
+	t.cover = coverAddress(d.Metadata.Art)
+	if t.cover == "" {
+		t.cover = coverAddress(d.Metadata.Glagol.Music.Cover)
 	}
 	if d.Paused != nil {
 		t.id = catalogID(d.Metadata.Glagol.Music.ID)
@@ -215,6 +225,8 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var cached, attempt string
+	var lookupID, lookupCover string
+	var lookupRetry time.Time
 	var color *[3]float64
 	var retry time.Time
 	for {
@@ -223,6 +235,14 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			url := a.coverURL()
+			if t := a.replacement.Load(); t != nil && url == "" && numericID.MatchString(t.id) {
+				if lookupID != t.id || (lookupCover == "" && !now.Before(lookupRetry)) {
+					lookupID = t.id
+					lookupRetry = now.Add(15 * time.Second)
+					lookupCover = trackCover(ctx, client, t.id)
+				}
+				url = lookupCover
+			}
 			if url != "" && url == cached {
 				a.color.Store(color)
 				continue
@@ -252,9 +272,35 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 			}
 			color = &rgb
 			cached = url
-			if a.coverURL() == url {
+			if t := a.replacement.Load(); a.coverURL() == url || (t != nil && lookupCover == url && lookupID == t.id) {
 				a.color.Store(color)
 			}
 		}
 	}
+}
+
+func trackCover(ctx context.Context, client *http.Client, id string) string {
+	if !numericID.MatchString(id) {
+		return ""
+	}
+	r, err := publicGet(ctx, client, "https://api.music.yandex.net/tracks/"+id)
+	if err != nil {
+		return ""
+	}
+	defer r.Body.Close()
+	var reply struct {
+		Result []struct {
+			Cover string          `json:"coverUri"`
+			ID    json.RawMessage `json:"id"`
+		} `json:"result"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&reply) != nil {
+		return ""
+	}
+	for _, track := range reply.Result {
+		if catalogID(track.ID) == id {
+			return coverAddress(track.Cover)
+		}
+	}
+	return ""
 }
