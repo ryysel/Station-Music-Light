@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const sampleURL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/42"
@@ -167,5 +168,27 @@ func TestDecoderEOS(t *testing.T) {
 	e.Write([]byte(" of stream, role=Single"))
 	if !e.eos {
 		t.Fatal("missed split EOS")
+	}
+}
+
+func TestSkipCancelsPreparation(t *testing.T) {
+	track := musicTrack{id: "42", state: "active"}
+	next := musicTrack{id: "43", state: "active"}
+	var current atomic.Pointer[musicTrack]
+	current.Store(&track)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var store indexStore
+	client := &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == catalogURL {
+			return response(200, sampleIndex), nil
+		}
+		current.Store(&next)
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}
+	p := fullPlayer{func() musicTrack { return *current.Load() }, func(context.Context, string, func() bool) error { t.Fatal("paused after a skip"); return nil }, &nativeArtwork{}, &atomic.Uint64{}}
+	if err := p.replace(ctx, client, &store, track); err != nil || ctx.Err() != nil || store.current.Load() == nil {
+		t.Fatalf("skip failed to cancel just the old recording: %v, parent: %v", err, ctx.Err())
 	}
 }

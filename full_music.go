@@ -64,10 +64,10 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, stops *atomic.Uint64)
 func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack) error {
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
-	prep, finish := context.WithTimeout(ctx, 15*time.Second)
-	defer finish()
 	stops := p.stops.Load()
-	index, err := store.update(prep, c)
+	// HTTP requests already have their own client timeout. Start the local
+	// decode budget only after the complete file is on the station.
+	index, err := store.update(ctx, c)
 	if err != nil {
 		return nil
 	}
@@ -75,23 +75,48 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if !ok || p.state().id != t.id {
 		return nil
 	}
+	prep, cancelPrep := context.WithCancel(ctx)
+	defer cancelPrep()
+	// A slow verification must not hold up the next selection or pause a
+	// different track. Stop observing before the plugin issues its own pause.
+	go func() {
+		for waitFor(prep, 250*time.Millisecond) {
+			current := p.state()
+			if p.stops.Load() != stops || (current.state != "unknown" && current.id != t.id) {
+				cancelPrep()
+				return
+			}
+		}
+	}()
 	f, err := downloadRecording(prep, c, rec)
 	if err != nil {
+		if prep.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("audio unavailable")
 	}
 	defer f.Close()
+	verify, cancelVerify := context.WithTimeout(prep, 3*time.Minute)
+	defer cancelVerify()
 	useMPG := false
-	expected, err := decodeRecording(prep, f, false, false)
-	if err != nil && prep.Err() == nil {
+	expected, err := decodeRecording(verify, f, false, false)
+	if err != nil && verify.Err() == nil {
 		if _, available := exec.LookPath("mpg123"); available == nil {
 			useMPG = true
-			expected, err = decodeRecording(prep, f, false, true)
+			expected, err = decodeRecording(verify, f, false, true)
 		}
 	}
-	if err != nil {
-		return fmt.Errorf("cannot decode replacement")
+	verifyErr := verify.Err()
+	if prep.Err() != nil {
+		return nil
 	}
-	finish()
+	cancelPrep()
+	if err != nil {
+		if verifyErr != nil {
+			return fmt.Errorf("replacement verification: %w", verifyErr)
+		}
+		return fmt.Errorf("cannot decode replacement: %w", err)
+	}
 	duration := time.Duration(expected) * time.Second / time.Duration(bytesPerSecond)
 	if rec.durationMS > 0 {
 		delta := duration - time.Duration(rec.durationMS)*time.Millisecond
@@ -110,6 +135,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		return nil
 	}
 	return p.takeOver(ctx, t, valid, func(session context.Context) error {
+		log.Printf("Full Music: track %s: native paused; starting verified audio (%d PCM bytes)", t.id, expected)
 		limited, cancel := context.WithTimeout(session, duration+12*time.Second)
 		defer cancel()
 		start := time.Now()
@@ -120,6 +146,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if n != expected || time.Since(start)+2*time.Second < duration {
 			return fmt.Errorf("incomplete playback")
 		}
+		log.Printf("Full Music: track %s: replacement finished (%d PCM bytes)", t.id, n)
 		return nil
 	})
 }
