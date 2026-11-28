@@ -38,10 +38,10 @@ Full Music подбирает для Яндекс Музыки треки без
 ## Как установить
 
 1. Установи YAM и Luna 0.2.32 или новее. В настройках Luna разреши запуск бинарных плагинов.
-2. [Скачай Full Music 0.2.0](https://github.com/ryysel/Station-Music-Light/releases/tag/v0.2.0) для своего профиля и скопируй файл `.yampkg` на колонку. Установи его командой `yam install --yes ./имя-файла.yampkg`. Например, для Мини 2:
+2. [Скачай Full Music 0.2.1](https://github.com/ryysel/Station-Music-Light/releases/tag/v0.2.1) для своего профиля и скопируй файл `.yampkg` на колонку. Установи его командой `yam install --yes ./имя-файла.yampkg`. Например, для Мини 2:
    ```sh
-   yam install --yes ./music-light-0.2.0-yandexmini_2.yampkg
+   yam install --yes ./music-light-0.2.1-yandexmini_2.yampkg
    ```
 3. При первой установке включи автозапуск Full Music. В веб-панели Luna (`http://IP-колонки:8099`) открой **Endpoints**, найди `service/enable`, выбери плагин с окончанием `.music-light` и нажми **«Отправить»**. Плагин сразу заработает и дальше будет запускаться вместе с Luna. Если обновляешь уже включённый плагин, этот шаг пропусти.
 
-[Исходники версии 0.2.0 и инструкция по сборке](https://github.com/ryysel/Station-Music-Light/tree/v0.2.0#сборка-и-проверка-пакета)
+[Исходники версии 0.2.1 и инструкция по сборке](https://github.com/ryysel/Station-Music-Light/tree/v0.2.1#сборка-и-проверка-пакета)
