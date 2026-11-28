@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -55,12 +55,18 @@ func (l luna) request(ctx context.Context, method, path string, body, out any) e
 	return err
 }
 
-func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64) {
+func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, stops *atomic.Uint64) {
 	for ctx.Err() == nil {
 		var e struct {
-			Phase string `json:"phase"`
+			Phase      string `json:"phase"`
+			Final      bool   `json:"final"`
+			Initial    bool   `json:"initial_snapshot"`
+			Transcript string `json:"transcript"`
 		}
 		err := l.post(ctx, "/speech/next", struct{}{}, &e)
+		if err == nil && !e.Initial && e.Final && stopPhrase(e.Transcript) {
+			stops.Add(1)
+		}
 		if err == nil && e.Phase == "idle" {
 			idleUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
 		} else {
@@ -94,9 +100,23 @@ func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
 }
 func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 	var art nativeArtwork
-	go art.watch(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
 	var idleUntil atomic.Int64
-	go observeSpeech(ctx, l, &idleUntil)
+	var stops atomic.Uint64
+	workers.Add(1)
+	go func() { defer workers.Done(); observeSpeech(ctx, l, &idleUntil, &stops) }()
+	if fullMusicEnabled() {
+		workers.Add(1)
+		go func() { defer workers.Done(); runFullMusic(ctx, &art, &stops) }()
+	}
+	if lights.count == 0 || mix.pcm == "" {
+		<-ctx.Done()
+		return
+	}
+	workers.Add(1)
+	go func() { defer workers.Done(); art.watch(ctx) }()
 	var spectrum spectrum
 	var envelope float64
 	owned := false
@@ -120,7 +140,7 @@ func run(ctx context.Context, l luna, lights output, mix playbackMix) {
 				owned = false
 				continue
 			}
-			if rgb == nil || !mix.stockPlayerAlone() {
+			if rgb == nil || (art.replacement.Load() == nil && !mix.stockPlayerAlone()) {
 				if owned {
 					if err := lights.off(ctx); err == nil {
 						owned = false
@@ -150,23 +170,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Start this plugin through Luna")
 		os.Exit(1)
 	}
+	// Audio is independent of the panel, LED permissions and dmix layout.
 	lights, err := deviceOutput(ctx, l)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, "Music Light:", err)
+		lights = output{}
 	}
 	if lights.fb != nil {
 		defer lights.fb.Close()
 	}
-	conf, err := os.ReadFile("/etc/asound.conf")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "cannot read ALSA configuration")
-		return
-	}
-	mix, err := parsePlaybackMix(string(conf))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return
+	var mix playbackMix
+	if lights.count > 0 {
+		conf, err := os.ReadFile("/etc/asound.conf")
+		if err == nil {
+			mix, err = parsePlaybackMix(string(conf))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Music Light: no supported playback mixer")
+		}
 	}
 	run(ctx, l, lights, mix)
 }

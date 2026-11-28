@@ -65,47 +65,92 @@ func directiveBytes(data []byte, field uint64) []byte {
 
 var musicCoverPath = regexp.MustCompile(`^avatars\.yandex\.net/get-music-content/[0-9]+/[A-Za-z0-9._-]+/%%$`)
 
-func directiveCover(data []byte) string {
-	var track struct {
-		Screen   string `json:"screen_type"`
-		Paused   bool   `json:"set_pause"`
+// Only extract the public track ID and artwork. The rest of a directive can
+// contain stream credentials; never retain or log the envelope.
+type musicTrack struct {
+	id, cover string
+	state     string // active, empty, paused, other or unknown
+}
+
+func (t musicTrack) quiet() bool { return t.state == "empty" || t.state == "paused" }
+
+func parseMusicTrack(data []byte) musicTrack {
+	if len(data) == 0 {
+		return musicTrack{state: "empty"}
+	}
+	var d struct {
+		Screen string `json:"screen_type"`
+		Paused *bool  `json:"set_pause"`
+		Stream struct {
+			ID json.RawMessage `json:"id"`
+		} `json:"stream"`
 		Metadata struct {
-			Art string `json:"art_image_url"`
+			Art    string `json:"art_image_url"`
+			Glagol struct {
+				Music struct {
+					ID json.RawMessage `json:"id"`
+				} `json:"music_metadata"`
+			} `json:"glagol_metadata"`
 		} `json:"metadata"`
 	}
 	payload := directiveBytes(directiveBytes(directiveBytes(data, 1), 2), 6)
-	if json.Unmarshal(payload, &track) != nil || track.Screen != "Music" || track.Paused || !musicCoverPath.MatchString(track.Metadata.Art) {
-		return ""
+	if json.Unmarshal(payload, &d) != nil {
+		return musicTrack{state: "unknown"}
 	}
-	return "https://" + strings.TrimSuffix(track.Metadata.Art, "%%") + "100x100"
+	if d.Screen != "Music" {
+		return musicTrack{state: "other"}
+	}
+	if d.Paused != nil && *d.Paused {
+		return musicTrack{state: "paused"}
+	}
+	t := musicTrack{state: "active"}
+	if musicCoverPath.MatchString(d.Metadata.Art) {
+		t.cover = "https://" + strings.TrimSuffix(d.Metadata.Art, "%%") + "100x100"
+	}
+	if d.Paused != nil {
+		t.id = catalogID(d.Metadata.Glagol.Music.ID)
+		if t.id == "" {
+			t.id = catalogID(d.Stream.ID)
+		}
+	}
+	return t
 }
-func nativeCoverURL() string {
+func nativeTrack() musicTrack {
+	const path = "/tmp/directiveSequencerState.proto"
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<10 {
+		return musicTrack{state: "unknown"}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return musicTrack{state: "unknown"}
+	}
+	defer f.Close()
+	data, err := readAllLimited(f, 256<<10)
+	if err != nil {
+		return musicTrack{state: "unknown"}
+	}
+	return parseMusicTrack(data)
+}
+
+type nativeArtwork struct {
+	color       atomic.Pointer[[3]float64]
+	replacement atomic.Pointer[musicTrack]
+}
+
+func (a *nativeArtwork) coverURL() string {
+	if t := a.replacement.Load(); t != nil {
+		return t.cover
+	}
 	paths, _ := filepath.Glob("/proc/asound/card*/pcm*p/sub*/status")
-	for _, path := range paths {
-		status, _ := os.ReadFile(path)
-		if !bytes.HasPrefix(status, []byte("state: RUNNING\n")) {
-			continue
+	for _, p := range paths {
+		status, _ := os.ReadFile(p)
+		if bytes.HasPrefix(status, []byte("state: RUNNING\n")) {
+			return nativeTrack().cover
 		}
-		const state = "/tmp/directiveSequencerState.proto"
-		info, err := os.Lstat(state)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 256<<10 {
-			return ""
-		}
-		f, err := os.Open(state)
-		if err != nil {
-			return ""
-		}
-		defer f.Close()
-		data, err := readAllLimited(f, 256<<10)
-		if err != nil {
-			return ""
-		}
-		return directiveCover(data)
 	}
 	return ""
 }
-
-type nativeArtwork struct{ color atomic.Pointer[[3]float64] }
 
 func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
@@ -177,7 +222,7 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			url := nativeCoverURL()
+			url := a.coverURL()
 			if url != "" && url == cached {
 				a.color.Store(color)
 				continue
@@ -207,7 +252,7 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 			}
 			color = &rgb
 			cached = url
-			if nativeCoverURL() == url {
+			if a.coverURL() == url {
 				a.color.Store(color)
 			}
 		}

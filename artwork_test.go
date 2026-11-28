@@ -23,10 +23,10 @@ func TestStockMusicDirective(t *testing.T) {
 		if tc.want {
 			want = "https://avatars.yandex.net/get-music-content/123/album-1/100x100"
 		}
-		if got := directiveCover(b); got != want {
+		if got := parseMusicTrack(b).cover; got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
-		if directiveCover(b[:len(b)-1]) != "" {
+		if parseMusicTrack(b[:len(b)-1]).cover != "" {
 			t.Fatal("accepted partial snapshot")
 		}
 	}

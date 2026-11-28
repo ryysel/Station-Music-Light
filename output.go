@@ -22,6 +22,10 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 	if err := l.request(ctx, "GET", "/device", nil, &d); err != nil {
 		return output{}, err
 	}
+	switch d.Model {
+	case "orion", "pickle", "saturn", "yandexstation", "jbl_link_music":
+		return output{}, fmt.Errorf("audio-only model %s", d.Model)
+	}
 	if d.Model == "yandexstation_2" {
 		fb, err := openStation2LED()
 		return output{l: l, count: station2LEDs, fb: fb}, err
