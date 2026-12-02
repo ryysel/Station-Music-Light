@@ -9,6 +9,7 @@ import (
 )
 
 type output struct {
+	model string
 	l     luna
 	path  string
 	count int
@@ -36,7 +37,7 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 	}
 	if d.Model == "yandexstation_2" {
 		fb, err := openStation2LED()
-		return output{l: l, count: station2LEDs, fb: fb}, err
+		return output{model: d.Model, l: l, count: station2LEDs, fb: fb}, err
 	}
 	for _, zone := range []string{"ring", "logo"} {
 		prefix := "led." + zone + "."
@@ -52,11 +53,17 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 			}
 		}
 		if rgb && count > 0 {
-			return output{l: l, path: "/led/" + zone, count: count}, nil
+			return output{model: d.Model, l: l, path: "/led/" + zone, count: count}, nil
 		}
 	}
 	return output{}, fmt.Errorf("no supported RGB ring or logo")
 }
+
+// These models have been compared with Station-airplay on the same covers.
+func (o output) usesAirPlayCoverColors() bool {
+	return o.model == "yandexmini_2" || o.model == "yandexplum" || o.model == "plum"
+}
+
 func (o output) draw(ctx context.Context, colors []string) error {
 	if o.fb != nil {
 		return o.fb.Colors(ctx, colors)

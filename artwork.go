@@ -170,9 +170,65 @@ func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	return b, err
 }
 
+type coverBin struct {
+	count int
+	sum   [3]float64
+}
+
+func (b coverBin) mean() [3]float64 {
+	rgb := b.sum
+	for i := range rgb {
+		rgb[i] /= float64(b.count)
+	}
+	return rgb
+}
+
+// A neutral background can occupy most of a cover with a red or gold subject.
+// Choose a visible cluster with real area; ignore isolated JPEG noise.
+func ringCoverColor(bins *[512]coverBin, dominant [3]float64, samples int) [3]float64 {
+	peak := max(dominant[0], dominant[1], dominant[2])
+	low := min(dominant[0], dominant[1], dominant[2])
+	if peak < .12 || low >= .85*peak {
+		var accent, visible coverBin
+		for _, b := range bins {
+			if b.count < 2 || b.count*200 < samples {
+				continue
+			}
+			rgb := b.mean()
+			v := max(rgb[0], rgb[1], rgb[2])
+			if v < .12 {
+				continue
+			}
+			if b.count > visible.count {
+				visible = b
+			}
+			if min(rgb[0], rgb[1], rgb[2]) <= .75*v && b.count > accent.count {
+				accent = b
+			}
+		}
+		if accent.count > 0 {
+			dominant = accent.mean()
+		} else if peak < .12 && visible.count > 0 {
+			dominant = visible.mean()
+		}
+	}
+	peak = max(dominant[0], dominant[1], dominant[2])
+	low = min(dominant[0], dominant[1], dominant[2])
+	// Match the warm white used by AirPlay on these rings.
+	if peak >= .75 && low > .90*peak {
+		return [3]float64{peak, .40 * peak, .40 * peak}
+	}
+	if low < .85*peak {
+		for i, v := range dominant {
+			dominant[i] = max(0, v-.30*(peak-v))
+		}
+	}
+	return dominant
+}
+
 // Pick the most populated colour neighbourhood rather than averaging
 // complementary colours into grey. Sample at most a 64x64 grid.
-func coverColor(r io.Reader) ([3]float64, bool) {
+func coverColor(r io.Reader, ringColors bool) ([3]float64, bool) {
 	var zero [3]float64
 	b, err := readAllLimited(r, 1<<20)
 	if err != nil {
@@ -186,11 +242,8 @@ func coverColor(r io.Reader) ([3]float64, bool) {
 	if err != nil {
 		return zero, false
 	}
-	type cell struct {
-		count int
-		sum   [3]float64
-	}
-	var bins [512]cell
+	var bins [512]coverBin
+	samples := 0
 	best := 0
 	bounds := img.Bounds()
 	for y := bounds.Min.Y; y < bounds.Max.Y; y += max(1, (cfg.Height+63)/64) {
@@ -202,6 +255,7 @@ func coverColor(r io.Reader) ([3]float64, bool) {
 			i := (r>>13)<<6 | (g>>13)<<3 | b>>13
 			slot := &bins[i]
 			slot.count++
+			samples++
 			for j, v := range [3]uint32{r, g, b} {
 				slot.sum[j] += float64(v) / 65535
 			}
@@ -213,14 +267,14 @@ func coverColor(r io.Reader) ([3]float64, bool) {
 	if bins[best].count == 0 {
 		return zero, false
 	}
-	rgb := bins[best].sum
-	for j := range rgb {
-		rgb[j] /= float64(bins[best].count)
+	rgb := bins[best].mean()
+	if ringColors {
+		rgb = ringCoverColor(&bins, rgb, samples)
 	}
 	return rgb, true
 }
 
-func (a *nativeArtwork) watch(ctx context.Context) {
+func (a *nativeArtwork) watch(ctx context.Context, ringColors bool) {
 	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -265,7 +319,7 @@ func (a *nativeArtwork) watch(ctx context.Context) {
 				resp.Body.Close()
 				continue
 			}
-			rgb, ok := coverColor(resp.Body)
+			rgb, ok := coverColor(resp.Body, ringColors)
 			resp.Body.Close()
 			if !ok {
 				continue

@@ -94,16 +94,30 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 		}
 	}
 }
-func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
-	if rgb == [3]float64{} {
-		rgb = [3]float64{.22, .22, .27}
-	}
-	// A dark album should keep its hue without disappearing at low band levels.
-	if peak := max(rgb[0], rgb[1], rgb[2]); peak > 0 && peak < 0.60 {
-		for i := range rgb {
-			rgb[i] *= 0.60 / peak
+func (o output) frame(rgb [3]float64, s *spectrum, animated bool) []string {
+	if o.usesAirPlayCoverColors() {
+		// Preserve the artwork's value. Lifting a near-black grey to 60% made
+		// several unrelated dark sleeves look like the same bright white.
+		if rgb == [3]float64{} {
+			rgb = [3]float64{.07, .07, .07}
+		}
+		if o.model != "yandexmini_2" {
+			// Lite 2's AirPlay white balance. Mini 2 already gets its matrix in Luna.
+			rgb[0] *= 1.5
+			rgb[1] *= .5
+			rgb[2] *= .71
+		}
+	} else {
+		if rgb == [3]float64{} {
+			rgb = [3]float64{.22, .22, .27}
+		}
+		if peak := max(rgb[0], rgb[1], rgb[2]); peak > 0 && peak < .60 {
+			for i := range rgb {
+				rgb[i] *= .60 / peak
+			}
 		}
 	}
+	count := o.count
 	levels := [3]float64{s.history[0], math.Max(s.history[1], s.history[2]), s.history[3]}
 	out := make([]string, count)
 	for i := range out {
@@ -111,7 +125,10 @@ func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
 		if animated {
 			brightness = .09 + .9*math.Pow(levels[i*3/count], 1.3)
 		}
-		out[i] = fmt.Sprintf("#%02x%02x%02x", int(rgb[0]*255*brightness), int(rgb[1]*255*brightness), int(rgb[2]*255*brightness))
+		r := int(min(255, rgb[0]*255*brightness))
+		g := int(min(255, rgb[1]*255*brightness))
+		b := int(min(255, rgb[2]*255*brightness))
+		out[i] = fmt.Sprintf("#%02x%02x%02x", r, g, b)
 	}
 	return out
 }
@@ -144,7 +161,7 @@ func run(ctx context.Context, l luna) {
 		mix, _ = parsePlaybackMix(string(conf))
 	}
 	workers.Add(1)
-	go func() { defer workers.Done(); art.watch(ctx) }()
+	go func() { defer workers.Done(); art.watch(ctx, lights.usesAirPlayCoverColors()) }()
 	var spectrum spectrum
 	var envelope float64
 	owned := false
@@ -174,7 +191,7 @@ func run(ctx context.Context, l luna) {
 				continue
 			}
 			if rgb == nil && replacement != nil {
-				rgb = &[3]float64{.22, .22, .27}
+				rgb = &[3]float64{}
 			}
 			if rgb == nil || (replacement == nil && (mix.pcm == "" || !mix.stockPlayerAlone())) {
 				if owned {
@@ -192,7 +209,7 @@ func run(ctx context.Context, l luna) {
 				owned = false
 				continue
 			}
-			if err := lights.draw(ctx, frame(*rgb, &spectrum, animated, lights.count)); err == nil {
+			if err := lights.draw(ctx, lights.frame(*rgb, &spectrum, animated)); err == nil {
 				owned = true
 				if replacement != nil && replacement != lit && art.color.Load() != nil {
 					lit = replacement

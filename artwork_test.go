@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"testing"
 )
 
@@ -29,5 +34,39 @@ func TestStockMusicDirective(t *testing.T) {
 		if parseMusicTrack(b[:len(b)-1]).cover != "" {
 			t.Fatal("accepted partial snapshot")
 		}
+	}
+}
+
+func TestNeutralCoverBackgroundAndRedSubject(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		subject image.Rectangle
+		wantRed bool
+	}{
+		{"red subject", image.Rect(10, 10, 26, 26), true},
+		{"one red pixel", image.Rect(10, 10, 11, 11), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := image.NewRGBA(image.Rect(0, 0, 48, 48))
+			draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 45}), image.Point{}, draw.Src)
+			draw.Draw(img, tc.subject, image.NewUniform(color.RGBA{R: 200, G: 16, B: 20, A: 255}), image.Point{}, draw.Src)
+			var data bytes.Buffer
+			if err := png.Encode(&data, img); err != nil {
+				t.Fatal(err)
+			}
+			for _, useAccents := range []bool{false, true} {
+				rgb, ok := coverColor(bytes.NewReader(data.Bytes()), useAccents)
+				if !ok {
+					t.Fatal("undecodable fixture")
+				}
+				if useAccents && tc.wantRed {
+					if rgb[0] < .7 || rgb[1] > .10 || rgb[2] > .10 {
+						t.Fatalf("lost red subject: %v", rgb)
+					}
+				} else if rgb[0] != rgb[1] || rgb[1] != rgb[2] || rgb[0] > .2 {
+					t.Fatalf("background became %v", rgb)
+				}
+			}
+		})
 	}
 }
