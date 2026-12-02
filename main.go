@@ -72,6 +72,8 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 			if intent != "" && art.replacement.Load() != nil {
 				log.Printf("Full Music: replacement control: action=%s local=%t", intent, local)
 			}
+			// Play, previous and restart belong to the native queue. A new native
+			// selection makes the replacement yield without sending a second command.
 			// A spotter hit alone does not mean the firmware will start the next
 			// song. Keep playing until a voice request or a new native directive.
 			if intent == "stop" || (intent == "next" && !local) {

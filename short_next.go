@@ -15,7 +15,7 @@ import (
 // a player request or publishing a command to Luna. Only match the SDK's own
 // spotter event, never arbitrary transcripts or song metadata.
 var shortNextLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[command_spotter_capability\.cpp:\d+\] Command phrase spotted: дальше$`)
-var nativeRequestLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(\.[^ ]+)?) via `)
+var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause\.activation|clear_queue\.activation) via ([A-Za-z0-9_]+)(?: |$)`)
 
 type logCursor struct {
 	info   os.FileInfo
@@ -64,44 +64,85 @@ func (c *logCursor) read(path string, visit func([]byte)) bool {
 
 const shortNextSettle = 5 * time.Second
 
-type shortNextLog struct {
-	active, rotated logCursor
-	hit, handled    time.Time
+type replacementLog struct {
+	active, rotated               logCursor
+	since, hit, suppressNextUntil time.Time
+	request, pause, clear         time.Time
+	voice                         bool
 }
 
-func (s *shortNextLog) ready(path string, now time.Time) bool {
+func (s *replacementLog) poll(path string, now time.Time) string {
 	visit := func(line []byte) {
 		var match [][]byte
-		var latest *time.Time
 		switch {
 		case bytes.HasSuffix(line, []byte("Command phrase spotted: дальше")):
 			match = shortNextLine.FindSubmatch(line)
-			latest = &s.hit
 		case bytes.Contains(line, []byte("] routeDirective ")):
-			match = nativeRequestLine.FindSubmatch(line)
-			latest = &s.handled
+			match = nativeRouteLine.FindSubmatch(line)
 		}
 		if match == nil {
 			return
 		}
 		ts, err := time.ParseInLocation("2006-01-02 15:04:05.000", string(match[1]), now.Location())
-		if err == nil && !ts.After(now.Add(200*time.Millisecond)) && ts.After(*latest) {
-			*latest = ts
+		if err != nil || !ts.After(s.since) || ts.After(now.Add(200*time.Millisecond)) {
+			return
+		}
+		if len(match) == 2 {
+			if ts.After(s.hit) {
+				s.hit = ts
+			}
+			return
+		}
+		route, handler := string(match[2]), string(match[3])
+		switch route {
+		case "player_pause.activation":
+			if handler == "LegacyPlayerDirectiveHandler" && ts.After(s.pause) {
+				s.pause = ts
+			}
+		case "clear_queue.activation":
+			if handler == "AliceCapability" && ts.After(s.clear) {
+				s.clear = ts
+			}
+		default:
+			if ts.After(s.request) {
+				s.request = ts
+				s.voice = route == "listen.VOICE_INPUT"
+			}
 		}
 	}
 	s.rotated.read(path+".1", visit)
-	readable := s.active.read(path, visit)
+	if !s.active.read(path, visit) {
+		return ""
+	}
+	// The native queue was already paused by our handoff. A fresh voice request
+	// followed by the firmware's pause + clear pair is a new stop, even if the
+	// final transcript never reaches the plugin. Never use our own TEXT_INPUT,
+	// a lone pause, or an earlier replacement's log records as a stop signal.
+	if s.voice && !s.pause.Before(s.request) && !s.clear.Before(s.request) &&
+		s.pause.Sub(s.clear).Abs() <= 250*time.Millisecond && s.pause.Sub(s.request) <= 10*time.Second &&
+		now.Sub(s.clear) >= 0 && now.Sub(s.clear) < 4*time.Second {
+		return "stop"
+	}
 	age := now.Sub(s.hit)
-	return readable && s.hit.After(s.handled) && age >= 600*time.Millisecond && age < 4*time.Second
+	if s.hit.After(s.request) && s.hit.After(s.suppressNextUntil) && age >= 600*time.Millisecond && age < 4*time.Second {
+		return "next"
+	}
+	return ""
 }
 
-func (p fullPlayer) forwardShortNext(watch, service context.Context, since time.Time, quiet func() bool) time.Time {
+func (p fullPlayer) watchTransport(watch, service context.Context, since time.Time, quiet func() bool) time.Time {
 	const path = "/data/quasar/daemons_logs/maind.log"
-	events := shortNextLog{handled: since}
+	events := replacementLog{since: since}
 	var lastSubmission time.Time
 	for waitFor(watch, 200*time.Millisecond) {
-		if !events.ready(path, time.Now()) || !quiet() {
+		action := events.poll(path, time.Now())
+		if action == "" || !quiet() {
 			continue
+		}
+		if action == "stop" {
+			p.interrupts.Add(1)
+			log.Print("Full Music: replacement control: native player pause and queue clear")
+			return lastSubmission
 		}
 		hit := events.hit
 		submitted := false
@@ -109,7 +150,7 @@ func (p fullPlayer) forwardShortNext(watch, service context.Context, since time.
 		// request log and selection immediately before it writes the command.
 		// Once submitted, let q finish normally even if the new track starts.
 		allowed := func() bool {
-			submitted = watch.Err() == nil && events.ready(path, time.Now()) && quiet()
+			submitted = watch.Err() == nil && events.poll(path, time.Now()) == "next" && quiet()
 			return submitted
 		}
 		err := p.command(service, "дальше", allowed)
@@ -122,11 +163,11 @@ func (p fullPlayer) forwardShortNext(watch, service context.Context, since time.
 			// Allow another explicit attempt if the queue never moves. Old or
 			// repeated detections must not issue another advance in the meantime.
 			lastSubmission = time.Now()
-			events.handled = lastSubmission.Add(shortNextSettle)
+			events.suppressNextUntil = lastSubmission.Add(shortNextSettle)
 			continue
 		}
-		if hit.After(events.handled) {
-			events.handled = hit
+		if hit.After(events.suppressNextUntil) {
+			events.suppressNextUntil = hit
 		}
 	}
 	return lastSubmission

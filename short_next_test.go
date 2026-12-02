@@ -24,10 +24,10 @@ func TestShortNextFromCurrentReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	events := shortNextLog{handled: start}
+	events := replacementLog{since: start}
 	check := func(after time.Duration, want bool) {
 		t.Helper()
-		if got := events.ready(path, start.Add(after)); got != want {
+		if got := events.poll(path, start.Add(after)) == "next"; got != want {
 			t.Fatalf("at %s: ready=%v, want %v", after, got, want)
 		}
 	}
@@ -47,4 +47,46 @@ func TestShortNextFromCurrentReplacement(t *testing.T) {
 	put(4*time.Second, hit)
 	check(5*time.Second, true)
 	check(9*time.Second, false)
+}
+
+func TestNativeVoiceStopDuringReplacement(t *testing.T) {
+	const voice = "listen.VOICE_INPUT via AliceCapability"
+	const pause = "player_pause.activation via LegacyPlayerDirectiveHandler"
+	const clear = "clear_queue.activation via AliceCapability"
+	type event struct {
+		ms    int
+		route string
+	}
+	cases := []struct {
+		name string
+		rows []event
+		want string
+	}{
+		{"same stop pair", []event{{120, voice}, {501, pause}, {502, clear}}, "stop"},
+		{"old replacement", []event{{-700, voice}, {-230, pause}, {-229, clear}}, ""},
+		{"plugin pause", []event{{120, "alice_request.TEXT_INPUT via AliceCapability"}, {501, pause}, {502, clear}}, ""},
+		{"pause only", []event{{120, voice}, {501, pause}}, ""},
+		{"queue clear only", []event{{120, voice}, {502, clear}}, ""},
+		{"different dialog", []event{{120, voice}, {350, pause}, {400, voice}, {502, clear}}, ""},
+		{"new native playback", []event{{120, voice}, {300, "audio_play.activation via AliceCapability"}, {501, pause}, {502, clear}}, ""},
+		{"unrelated route", []event{{120, voice}, {501, "player_pause.activation via Other"}, {502, clear}}, ""},
+		{"unpaired times", []event{{120, voice}, {200, pause}, {600, clear}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "maind.log")
+			start := time.Now().Truncate(time.Millisecond)
+			var log string
+			for _, e := range tc.rows {
+				log += fmt.Sprintf("[1:2] [%s] [sdk] [info] [directive_sequencer.cpp:767] routeDirective (id)%s\n", start.Add(time.Duration(e.ms)*time.Millisecond).Format("2006-01-02 15:04:05.000"), e.route)
+			}
+			if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := replacementLog{since: start}
+			if got := s.poll(path, start.Add(time.Second)); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
 }
