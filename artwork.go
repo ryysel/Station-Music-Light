@@ -171,27 +171,27 @@ func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 }
 
 type coverBin struct {
-	count int
-	sum   [3]float64
+	weight uint64 // sum of 16-bit pixel opacities
+	sum    [3]uint64
 }
 
 func (b coverBin) mean() [3]float64 {
-	rgb := b.sum
-	for i := range rgb {
-		rgb[i] /= float64(b.count)
+	var rgb [3]float64
+	for i, sum := range b.sum {
+		rgb[i] = float64(sum) / float64(b.weight*65535)
 	}
 	return rgb
 }
 
-// A neutral background can occupy most of a cover with a red or gold subject.
-// Choose a visible cluster with real area; ignore isolated JPEG noise.
-func ringCoverColor(bins *[512]coverBin, dominant [3]float64, samples int) [3]float64 {
+// Keep a real accent on neutral sleeves without letting an isolated bright
+// logo set the intensity of a nearly black photograph.
+func artworkAccent(bins *[512]coverBin, dominant [3]float64, levels *[256]uint64, total uint64) [3]float64 {
 	peak := max(dominant[0], dominant[1], dominant[2])
 	low := min(dominant[0], dominant[1], dominant[2])
 	if peak < .12 || low >= .85*peak {
 		var accent, visible coverBin
 		for _, b := range bins {
-			if b.count < 2 || b.count*200 < samples {
+			if b.weight <= 65535 || b.weight*200 < total {
 				continue
 			}
 			rgb := b.mean()
@@ -199,36 +199,53 @@ func ringCoverColor(bins *[512]coverBin, dominant [3]float64, samples int) [3]fl
 			if v < .12 {
 				continue
 			}
-			if b.count > visible.count {
+			if b.weight > visible.weight {
 				visible = b
 			}
-			if min(rgb[0], rgb[1], rgb[2]) <= .75*v && b.count > accent.count {
+			if min(rgb[0], rgb[1], rgb[2]) <= .75*v && b.weight > accent.weight {
 				accent = b
 			}
 		}
-		if accent.count > 0 {
+		if accent.weight > 0 {
 			dominant = accent.mean()
-		} else if peak < .12 && visible.count > 0 {
+		} else if peak < .12 && visible.weight > 0 {
 			dominant = visible.mean()
 		}
 	}
 	peak = max(dominant[0], dominant[1], dominant[2])
 	low = min(dominant[0], dominant[1], dominant[2])
-	// Match the warm white used by AirPlay on these rings.
-	if peak >= .75 && low > .90*peak {
-		return [3]float64{peak, .40 * peak, .40 * peak}
-	}
-	if low < .85*peak {
+	if low >= .92*peak {
+		// Near-neutral JPEG noise is not a hue. Leave white balance to the output.
+		grey := .2126*dominant[0] + .7152*dominant[1] + .0722*dominant[2]
+		dominant = [3]float64{grey, grey, grey}
+		peak = grey
+	} else if low < .85*peak {
 		for i, v := range dominant {
 			dominant[i] = max(0, v-.30*(peak-v))
 		}
+	}
+	// Let a subject reach twice the value of the 80th-percentile pixel. A small
+	// accent on black can still reach 20%; nothing is ever raised to this cap.
+	var weight uint64
+	for v, count := range levels {
+		weight += count
+		if weight*5 < total*4 {
+			continue
+		}
+		limit := max(.20, 2*float64(v)/255)
+		if peak > limit {
+			for i := range dominant {
+				dominant[i] *= limit / peak
+			}
+		}
+		break
 	}
 	return dominant
 }
 
 // Pick the most populated colour neighbourhood rather than averaging
 // complementary colours into grey. Sample at most a 64x64 grid.
-func coverColor(r io.Reader, ringColors bool) ([3]float64, bool) {
+func coverColor(r io.Reader, useAccents bool) ([3]float64, bool) {
 	var zero [3]float64
 	b, err := readAllLimited(r, 1<<20)
 	if err != nil {
@@ -243,7 +260,8 @@ func coverColor(r io.Reader, ringColors bool) ([3]float64, bool) {
 		return zero, false
 	}
 	var bins [512]coverBin
-	samples := 0
+	var levels [256]uint64
+	var total uint64
 	best := 0
 	bounds := img.Bounds()
 	for y := bounds.Min.Y; y < bounds.Max.Y; y += max(1, (cfg.Height+63)/64) {
@@ -252,29 +270,37 @@ func coverColor(r io.Reader, ringColors bool) ([3]float64, bool) {
 			if a == 0 {
 				continue
 			}
+			weight := uint64(65535)
+			if useAccents {
+				// RGBA returns premultiplied components. A translucent red is still
+				// red, but must cast a smaller vote than an opaque background pixel.
+				r, g, b = r*65535/a, g*65535/a, b*65535/a
+				weight = uint64(a)
+				levels[max(r, g, b)>>8] += weight
+				total += weight
+			}
 			i := (r>>13)<<6 | (g>>13)<<3 | b>>13
 			slot := &bins[i]
-			slot.count++
-			samples++
+			slot.weight += weight
 			for j, v := range [3]uint32{r, g, b} {
-				slot.sum[j] += float64(v) / 65535
+				slot.sum[j] += uint64(v) * weight
 			}
-			if slot.count > bins[best].count {
+			if slot.weight > bins[best].weight {
 				best = int(i)
 			}
 		}
 	}
-	if bins[best].count == 0 {
+	if bins[best].weight == 0 {
 		return zero, false
 	}
 	rgb := bins[best].mean()
-	if ringColors {
-		rgb = ringCoverColor(&bins, rgb, samples)
+	if useAccents {
+		rgb = artworkAccent(&bins, rgb, &levels, total)
 	}
 	return rgb, true
 }
 
-func (a *nativeArtwork) watch(ctx context.Context, ringColors bool) {
+func (a *nativeArtwork) watch(ctx context.Context, useAccents bool) {
 	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -319,7 +345,7 @@ func (a *nativeArtwork) watch(ctx context.Context, ringColors bool) {
 				resp.Body.Close()
 				continue
 			}
-			rgb, ok := coverColor(resp.Body, ringColors)
+			rgb, ok := coverColor(resp.Body, useAccents)
 			resp.Body.Close()
 			if !ok {
 				continue

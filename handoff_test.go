@@ -58,8 +58,8 @@ func TestLightDiscoveryRetriesAfterColdStart(t *testing.T) {
 	}
 }
 
-func TestDarkCoverRemainsVisible(t *testing.T) {
-	colors := (output{model: "yandexstation_2", count: 89}).frame([3]float64{.087, .149, .167}, new(spectrum), false)
+func TestLegacyDarkCoverRemainsVisible(t *testing.T) {
+	colors := (output{model: "yandexmicro", count: 6}).frame([3]float64{.087, .149, .167}, new(spectrum), false)
 	if colors[0] != "#3b6672" && colors[0] != "#3b6673" {
 		t.Fatalf("unexpected dark cover colour: %s", colors[0])
 	}

@@ -59,9 +59,9 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 	return output{}, fmt.Errorf("no supported RGB ring or logo")
 }
 
-// These models have been compared with Station-airplay on the same covers.
-func (o output) usesAirPlayCoverColors() bool {
-	return o.model == "yandexmini_2" || o.model == "yandexplum" || o.model == "plum"
+// Other profiles retain their original dominant-colour and brightness policy.
+func (o output) usesArtworkAccents() bool {
+	return o.model == "yandexmini_2" || o.model == "yandexplum" || o.model == "plum" || o.model == "yandexstation_2"
 }
 
 func (o output) draw(ctx context.Context, colors []string) error {

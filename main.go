@@ -95,19 +95,7 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 	}
 }
 func (o output) frame(rgb [3]float64, s *spectrum, animated bool) []string {
-	if o.usesAirPlayCoverColors() {
-		// Preserve the artwork's value. Lifting a near-black grey to 60% made
-		// several unrelated dark sleeves look like the same bright white.
-		if rgb == [3]float64{} {
-			rgb = [3]float64{.07, .07, .07}
-		}
-		if o.model != "yandexmini_2" {
-			// Lite 2's AirPlay white balance. Mini 2 already gets its matrix in Luna.
-			rgb[0] *= 1.5
-			rgb[1] *= .5
-			rgb[2] *= .71
-		}
-	} else {
+	if !o.usesArtworkAccents() {
 		if rgb == [3]float64{} {
 			rgb = [3]float64{.22, .22, .27}
 		}
@@ -115,6 +103,14 @@ func (o output) frame(rgb [3]float64, s *spectrum, animated bool) []string {
 			for i := range rgb {
 				rgb[i] *= .60 / peak
 			}
+		}
+	} else if o.model == "plum" || o.model == "yandexplum" {
+		// Measured Lite 2 white balance. Scale all channels together at the
+		// top end so bright pulses do not clip red and change the hue.
+		rgb = [3]float64{rgb[0] * 1.5, rgb[1] * .5, rgb[2] * .71}
+		peak := max(1, rgb[0], rgb[1], rgb[2])
+		for i := range rgb {
+			rgb[i] /= peak
 		}
 	}
 	count := o.count
@@ -161,7 +157,7 @@ func run(ctx context.Context, l luna) {
 		mix, _ = parsePlaybackMix(string(conf))
 	}
 	workers.Add(1)
-	go func() { defer workers.Done(); art.watch(ctx, lights.usesAirPlayCoverColors()) }()
+	go func() { defer workers.Done(); art.watch(ctx, lights.usesArtworkAccents()) }()
 	var spectrum spectrum
 	var envelope float64
 	owned := false
@@ -191,7 +187,11 @@ func run(ctx context.Context, l luna) {
 				continue
 			}
 			if rgb == nil && replacement != nil {
+				// Missing artwork and a successfully decoded black cover are distinct.
 				rgb = &[3]float64{}
+				if lights.usesArtworkAccents() {
+					rgb = &[3]float64{.07, .07, .07}
+				}
 			}
 			if rgb == nil || (replacement == nil && (mix.pcm == "" || !mix.stockPlayerAlone())) {
 				if owned {

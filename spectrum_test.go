@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"math"
+	"os"
 	"testing"
 )
 
@@ -52,15 +54,16 @@ func TestSpeakerMixer(t *testing.T) {
 	}
 }
 
-func TestMini2AndLite2KeepDarkCoversDim(t *testing.T) {
+func TestArtworkOutputsKeepDarkCoversDim(t *testing.T) {
 	full := &spectrum{history: [4]float64{1, 1, 1, 1}}
 	for _, tt := range []struct{ model, dark, red string }{
 		{"yandexmini_2", "#0e0e0f", "#fc0000"},
-		{"yandexplum", "#16070b", "#ff0000"},
-		{"plum", "#16070b", "#ff0000"},
+		{"yandexstation_2", "#0e0e0f", "#fc0000"},
+		{"yandexplum", "#16070b", "#fc0000"},
+		{"plum", "#16070b", "#fc0000"},
 	} {
 		o := output{model: tt.model, count: 3}
-		if !o.usesAirPlayCoverColors() {
+		if !o.usesArtworkAccents() {
 			t.Fatal(tt.model)
 		}
 		if got := o.frame([3]float64{15. / 255, 15. / 255, 16. / 255}, full, true)[0]; got != tt.dark {
@@ -68,6 +71,50 @@ func TestMini2AndLite2KeepDarkCoversDim(t *testing.T) {
 		}
 		if got := o.frame([3]float64{1, 0, 0}, full, true)[0]; got != tt.red {
 			t.Errorf("%s: red = %s, want %s", tt.model, got, tt.red)
+		}
+	}
+}
+
+func TestBlackArtworkStaysBlackAtEveryBandLevel(t *testing.T) {
+	s := &spectrum{history: [4]float64{1, .5, .75, .2}}
+	for model, count := range map[string]int{"yandexmini_2": 6, "plum": 3, "yandexplum": 3, "yandexstation_2": 89} {
+		o := output{model: model, count: count}
+		for _, animated := range []bool{false, true} {
+			for _, c := range o.frame([3]float64{}, s, animated) {
+				if c != "#000000" {
+					t.Fatalf("%s: %s", model, c)
+				}
+			}
+		}
+	}
+}
+
+func TestStation2CoverTransitionWritesRGBAndClearsWhite(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "frame")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	out := output{model: "yandexstation_2", count: station2LEDs, fb: &framebufferLED{file: file, bytesPerPixel: 4}}
+	for _, tc := range []struct {
+		rgb  [3]float64
+		want [4]byte
+	}{
+		{[3]float64{1, 0, 0}, [4]byte{191, 0, 0, 0}},
+		{[3]float64{.1, .1, .1}, [4]byte{19, 19, 19, 0}},
+		{[3]float64{}, [4]byte{}},
+	} {
+		if err := out.draw(context.Background(), out.frame(tc.rgb, &spectrum{}, false)); err != nil {
+			t.Fatal(err)
+		}
+		frame := make([]byte, station2LEDs*4)
+		if _, err := file.ReadAt(frame, 0); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < len(frame); i += 4 {
+			if got := [4]byte(frame[i : i+4]); got != tc.want {
+				t.Fatalf("pixel %d: %v, want %v", i/4, got, tc.want)
+			}
 		}
 	}
 }
