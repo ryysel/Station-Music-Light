@@ -38,7 +38,7 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	done := make(chan struct{})
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
-	p := fullPlayer{nativeTrack, quasarText, art, interrupts}
+	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
 	last := p.state().id
 	for waitFor(ctx, 250*time.Millisecond) {
 		t := p.state()
