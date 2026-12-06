@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,8 @@ import (
 	"sync"
 	"time"
 )
+
+var errGroupUnavailable = errors.New("selected group outputs unavailable")
 
 const groupLog = "/data/quasar/daemons_logs/maind.log"
 const groupPort = "18762"
@@ -86,6 +90,7 @@ func (g *musicGroup) peer(host string) bool {
 }
 
 type groupMessage struct {
+	ContentSHA         string
 	Op, Track, Session string
 	Cover              string
 	ClockSynced        bool
@@ -180,6 +185,21 @@ func (g *musicGroup) gather(ctx context.Context, p fullPlayer, t musicTrack) (pe
 	return peers, nil
 }
 
+func recordingDigest(f *os.File) string {
+	if f == nil {
+		return ""
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() < 1024 || info.Size() > 32<<20 {
+		return ""
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.NewSectionReader(f, 0, info.Size())); err != nil || n != info.Size() {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool) error {
 	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false)
 }
@@ -204,7 +224,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		log.Printf("Full Music: reserved %d group outputs before stock handoff", len(peers))
 	}
 	if peers == nil && alreadyPaused {
-		return errors.New("selected group outputs unavailable")
+		return errGroupUnavailable
 	}
 	if peers == nil {
 		peers, err = g.gather(ctx, p, t)
@@ -265,9 +285,10 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		if _, err := io.ReadFull(d.pcm, prefix); err != nil {
 			return err
 		}
+		digest := recordingDigest(file)
 		for _, c := range peers {
 			c.SetDeadline(time.Now().Add(groupPauseWait + 8*time.Second))
-			if err := sendGroup(c, groupMessage{Op: "prepare", Revision: recordingRevision(g.cachedRecording), OffsetMS: pos.Milliseconds(), DurationMS: duration.Milliseconds()}); err != nil {
+			if err := sendGroup(c, groupMessage{Op: "prepare", ContentSHA: digest, Revision: recordingRevision(g.cachedRecording), OffsetMS: pos.Milliseconds(), DurationMS: duration.Milliseconds()}); err != nil {
 				return err
 			}
 			if _, err := c.Write(prefix); err != nil {
@@ -275,12 +296,15 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			}
 		}
 		var native *nativeSong
-		if p.art.nativeMusic.Load() {
+		if p.art.nativeMusic.Load() && nativeMP3(file) {
 			native, err = prepareNative(session, t, file, pos, duration)
-			if err != nil {
-				return err
+			if native != nil {
+				defer native.close()
+			} else if session.Err() != nil {
+				return session.Err()
+			} else {
+				log.Printf("Full Music: native group output unavailable, retaining PCM: %v", err)
 			}
-			defer native.close()
 		}
 		synced := kernelClockSynced()
 		// Each follower measures its offset to the leader immediately before start.
@@ -364,6 +388,8 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		}()
 		var n int64
 		if native != nil {
+			p.art.renderingNative.Store(true)
+			defer p.art.renderingNative.Store(false)
 			n, err = native.groupPlay(play, start, prefix, ahead, func() { ahead.Close() }, pos, duration)
 		} else {
 			n, err = playGroupPCM(play, start, prefix, ahead, g.output)

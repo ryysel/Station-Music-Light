@@ -218,6 +218,14 @@ func (s *nativeSong) close() {
 	}
 }
 
+func nativeMP3(file *os.File) bool {
+	if file == nil {
+		return false
+	}
+	_, e := recordingDuration(file)
+	return e == nil
+}
+
 func prepareNative(ctx context.Context, t musicTrack, file *os.File, offset, duration time.Duration) (*nativeSong, error) {
 	info, e := file.Stat()
 	if e != nil {

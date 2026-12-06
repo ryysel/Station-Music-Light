@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -46,5 +49,33 @@ func TestNativeMixerBufferTime(t *testing.T) {
 		if got := musicBufferTime(tc.params); got != tc.want {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestRecordingDigestCoversTheWholeFileWithoutMovingTheDecoder(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "recording")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := bytes.Repeat([]byte("fixture"), 300)
+	if _, err = f.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Seek(123, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256(b))
+	if got := recordingDigest(f); got != want {
+		t.Fatal(got)
+	}
+	if at, e := f.Seek(0, 1); e != nil || at != 123 {
+		t.Fatal(at, e)
+	}
+	if _, err = f.WriteAt([]byte{0}, 19); err != nil {
+		t.Fatal(err)
+	}
+	if recordingDigest(f) == want {
+		t.Fatal("accepted changed bytes for same catalog entry")
 	}
 }

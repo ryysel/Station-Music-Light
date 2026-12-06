@@ -205,7 +205,7 @@ func run(ctx context.Context, l luna) {
 				// During native music let Quasar render the cover hue itself.
 				// It can immediately overlay listening, calls or notifications.
 				var nativeColor *[3]float64
-				if (replacement == nil || art.nativeMusic.Load()) && rgb != nil && mix.pcm != "" && idleUntil.Load() > time.Now().UnixNano() && mix.stockPlayerAlone() {
+				if rgb != nil && idleUntil.Load() > time.Now().UnixNano() && (art.renderingNative.Load() || (replacement == nil && mix.pcm != "" && mix.stockPlayerAlone())) {
 					nativeColor = rgb
 				}
 				_ = palette.update(ctx, nativeColor)

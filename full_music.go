@@ -27,10 +27,9 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
 	group := loadGroup()
 	if group != nil {
+		art.rooms = group
 		group.store = &store
 		group.client = client
-	}
-	if group != nil {
 		defer group.forgetRecording()
 		listenerDone := make(chan struct{})
 		go func() { defer close(listenerDone); group.listen(ctx, p) }()
@@ -262,11 +261,17 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		var n int64
 		var err error
 		played := time.Duration(0)
-		if p.art.nativeMusic.Load() {
-			media, e := prepareNative(limited, t, f, offset, duration)
-			if e != nil {
-				return e
+		var media *nativeSong
+		if p.art.nativeMusic.Load() && nativeMP3(f) {
+			var e error
+			media, e = prepareNative(limited, t, f, offset, duration)
+			if e != nil && limited.Err() == nil {
+				log.Printf("Full Music: native music unavailable, retaining PCM: %v", e)
 			}
+		}
+		if media != nil {
+			p.art.renderingNative.Store(true)
+			defer p.art.renderingNative.Store(false)
 			err = media.play(limited, time.Now(), offset, duration)
 			media.close()
 			played = media.last - offset
@@ -330,7 +335,11 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	group.cachedRecording = rec
 	log.Printf("Full Music: using confirmed native route for %d stations", len(group.Members))
-	return group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true)
+	err = group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true)
+	if errors.Is(err, errGroupUnavailable) && stillSelected() {
+		return p.command(ctx, "продолжи", stillSelected)
+	}
+	return err
 }
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {

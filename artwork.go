@@ -195,13 +195,15 @@ func nativeTrack() musicTrack {
 }
 
 type nativeArtwork struct {
-	nativeMusic atomic.Bool      // firmware music renderer selected for Station 2
-	promoteAt   atomic.Int64     // fresh firmware request to change the playback route
-	stopAt      atomic.Int64     // last explicit pause/stop (Unix nanoseconds)
-	resumeAt    atomic.Int64     // most recent explicit play; invalidated by a new transport selection
-	follower    followerPlayback // accessed only by the artwork watcher
-	color       atomic.Pointer[[3]float64]
-	replacement atomic.Pointer[musicTrack]
+	rooms           *musicGroup // immutable route configuration, set before starting the player
+	renderingNative atomic.Bool
+	nativeMusic     atomic.Bool      // firmware music renderer selected for Station 2
+	promoteAt       atomic.Int64     // fresh firmware request to change the playback route
+	stopAt          atomic.Int64     // last explicit pause/stop (Unix nanoseconds)
+	resumeAt        atomic.Int64     // most recent explicit play; invalidated by a new transport selection
+	follower        followerPlayback // accessed only by the artwork watcher
+	color           atomic.Pointer[[3]float64]
+	replacement     atomic.Pointer[musicTrack]
 }
 
 func (a *nativeArtwork) coverURL() string {

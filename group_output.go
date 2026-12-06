@@ -152,34 +152,34 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	}
 	var native *nativeSong
 	pos, duration := time.Duration(prep.OffsetMS)*time.Millisecond, time.Duration(prep.DurationMS)*time.Millisecond
-	if p.art.nativeMusic.Load() && prep.Revision != "" && g.store != nil {
+	if p.art.nativeMusic.Load() && len(prep.ContentSHA) == 64 && g.store != nil {
 		if prep.DurationMS <= 0 || prep.DurationMS > 20*60*1000 || prep.OffsetMS < 0 || prep.OffsetMS >= prep.DurationMS {
 			return errors.New("invalid native group position")
 		}
-		index := g.store.current.Load()
-		if index == nil {
-			return errors.New("native follower catalog unavailable")
-		}
-		rec, ok := (*index)[t.followerID]
-		if !ok || recordingRevision(rec) != prep.Revision {
-			return errors.New("native follower recording changed")
-		}
-		f := g.cached
-		if f == nil || g.cachedRecording != rec {
-			var e error
-			f, e = downloadRecording(ctx, g.client, rec)
-			if e != nil {
-				return e
+		// Old peers, catalog updates, unsupported containers and failed fetches
+		// keep playing the leader's PCM instead of using unverified local bytes.
+		if index := g.store.current.Load(); index != nil {
+			if rec, ok := (*index)[t.followerID]; ok && recordingRevision(rec) == prep.Revision {
+				f := g.cached
+				if f == nil || g.cachedRecording != rec {
+					f, err = downloadRecording(ctx, g.client, rec)
+					if f != nil {
+						defer f.Close()
+					}
+				}
+				if f != nil && recordingDigest(f) == prep.ContentSHA && nativeMP3(f) {
+					native, err = prepareNative(ctx, musicTrack{id: t.followerID, cover: t.cover}, f, pos, duration)
+					if native != nil {
+						defer native.close()
+					}
+				}
 			}
-			defer f.Close()
 		}
-		native, err = prepareNative(ctx, musicTrack{id: t.followerID, cover: t.cover}, f, pos, duration)
-		if err != nil {
-			return err
-		}
-		defer native.close()
-		if !same() || p.interrupts.Load() != gen {
+		if ctx.Err() != nil || !same() || p.interrupts.Load() != gen {
 			return errors.New("follower changed during native preparation")
+		}
+		if native == nil {
+			log.Print("Full Music: native follower recording unavailable; using leader PCM")
 		}
 	}
 	if err := sendGroup(c, groupMessage{Op: "ready"}); err != nil {
@@ -265,6 +265,8 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	g.previousFollower = t
 	var n int64
 	if native != nil {
+		p.art.renderingNative.Store(true)
+		defer p.art.renderingNative.Store(false)
 		n, err = native.groupPlay(play, start, prefix, groupReader{c}, func() { c.SetReadDeadline(time.Now()) }, pos, duration)
 	} else {
 		n, err = playGroupPCM(play, start, prefix, groupReader{c}, g.output)

@@ -156,7 +156,7 @@ func (p fullPlayer) watchTransport(watch, service context.Context, since time.Ti
 	var lastSubmission time.Time
 	for waitFor(watch, 200*time.Millisecond) {
 		action := events.poll(path, time.Now())
-		if p.art.nativeMusic.Load() && !events.routeChange.IsZero() && time.Since(events.routeChange) < 2*time.Second && quiet() {
+		if current := p.art.replacement.Load(); current != nil && current.group == "" && p.art.renderingNative.Load() && p.art.rooms != nil && !events.routeChange.IsZero() && time.Since(events.routeChange) < 2*time.Second && quiet() && p.art.rooms.confirmedRoute(path, events.routeChange, time.Now()) != "" {
 			p.art.promoteAt.Store(events.routeChange.UnixNano())
 			p.interrupts.Add(1)
 			return lastSubmission
