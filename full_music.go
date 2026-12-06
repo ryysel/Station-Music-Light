@@ -26,12 +26,28 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	defer func() { <-done }()
 	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
 	group := loadGroup()
+	if group != nil {
+		defer group.forgetRecording()
+		listenerDone := make(chan struct{})
+		go func() { defer close(listenerDone); group.listen(ctx, p) }()
+		defer func() { <-listenerDone }()
+	}
 	selected := p.state()
 	last, lastGroup := selected.id, selected.group
 	var follower followerPlayback
 	var nextJoin time.Time
-	for waitFor(ctx, 250*time.Millisecond) {
+	poll := time.NewTicker(120 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+		}
 		t := p.state()
+		if group != nil {
+			group.expireRecording(t, time.Now())
+		}
 		if t.state == "unknown" {
 			continue
 		}
@@ -42,7 +58,7 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 			if !live {
 				if info, err := os.Stat("/tmp/directiveSequencerState.proto"); err == nil {
 					age := time.Since(info.ModTime())
-					live = age >= 0 && age < 35*time.Second && !groupQuiet()
+					live = age >= 0 && age < 35*time.Second
 				}
 			}
 			if live {
@@ -57,7 +73,6 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		if t.id == last && t.group == lastGroup {
 			continue
 		}
-		last, lastGroup = t.id, t.group
 		index := store.current.Load()
 		if index == nil {
 			continue
@@ -65,7 +80,15 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		if _, ok := (*index)[t.id]; !ok {
 			continue
 		}
-		if err := p.replace(ctx, client, &store, t, group); err != nil && ctx.Err() == nil {
+		if group != nil && !group.use.TryLock() {
+			continue
+		}
+		last, lastGroup = t.id, t.group
+		err := p.replace(ctx, client, &store, t, group)
+		if group != nil {
+			group.use.Unlock()
+		}
+		if err != nil && ctx.Err() == nil {
 			log.Printf("Full Music: track %s: %v", t.id, err)
 		}
 	}
@@ -75,13 +98,23 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	// during a download or decode, leave the new playback alone.
 	observed := time.Now()
 	generation := p.interrupts.Load()
-	index, err := store.update(ctx, c)
-	if err != nil {
-		return nil
+	index := store.current.Load()
+	var err error
+	// Promotion reuses the already validated, still-open recording of this
+	// very selection. A catalog change or an expired bookmark requires a fetch.
+	if group == nil || group.cached == nil || group.bookmark.id != t.id || time.Since(group.bookmark.at) > 2*time.Minute || index == nil || (*index)[t.id] != group.cachedRecording {
+		index, err = store.update(ctx, c)
+		if err != nil {
+			return nil
+		}
 	}
 	rec, ok := (*index)[t.id]
 	if !ok || p.state().id != t.id {
 		return nil
+	}
+	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || t.group == "") {
+		group.bookmark = groupBookmark{}
+		group.forgetRecording()
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -98,44 +131,67 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 			}
 		}
 	}()
-	f, err := downloadRecording(lifetime, c, rec)
+	var f *os.File
+	var duration time.Duration
+	if group != nil && group.cached != nil && group.cachedRecording == rec && group.bookmark.id == t.id {
+		duration = group.cachedDuration
+		f = group.cached
+		group.cached = nil
+	}
+	if f == nil {
+		f, err = downloadRecording(lifetime, c, rec)
+	}
 	if err != nil {
 		if lifetime.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("audio unavailable")
 	}
-	defer f.Close()
+	defer func() {
+		if group != nil && group.bookmark.id == t.id && ctx.Err() == nil {
+			group.forgetRecording()
+			group.cached = f
+			group.cachedRecording = rec
+			group.cachedDuration = duration
+			return
+		}
+		f.Close()
+	}()
 	limit := time.AfterFunc(3*time.Minute, cancel)
 	defer limit.Stop()
-	duration, err := recordingDuration(f)
-	slow := errors.Is(err, errUnsupported)
-	if err != nil && !slow {
-		return err
-	}
-	d, err := openRecording(lifetime, f)
-	if err != nil {
-		return fmt.Errorf("cannot decode replacement: %w", err)
-	}
-	defer d.close()
-	if slow {
-		duration, err = d.duration()
-		if err != nil {
+	var d *pcmDecoder
+	// The same open file already passed the length and decoder checks. Reserve
+	// the group and pause the wrong stock stream before restarting its decoder.
+	if duration == 0 || t.group == "" {
+		duration, err = recordingDuration(f)
+		slow := errors.Is(err, errUnsupported)
+		if err != nil && !slow {
 			return err
 		}
 		d, err = openRecording(lifetime, f)
 		if err != nil {
-			return err
+			return fmt.Errorf("cannot decode replacement: %w", err)
 		}
 		defer d.close()
-	}
-	if duration < time.Second || duration > 20*time.Minute {
-		return fmt.Errorf("unsupported recording length")
-	}
-	if rec.durationMS > 0 {
-		delta := duration - time.Duration(rec.durationMS)*time.Millisecond
-		if delta < -5*time.Second || delta > 5*time.Second {
-			return fmt.Errorf("catalog duration mismatch")
+		if slow {
+			duration, err = d.duration()
+			if err != nil {
+				return err
+			}
+			d, err = openRecording(lifetime, f)
+			if err != nil {
+				return err
+			}
+			defer d.close()
+		}
+		if duration < time.Second || duration > 20*time.Minute {
+			return fmt.Errorf("unsupported recording length")
+		}
+		if rec.durationMS > 0 {
+			delta := duration - time.Duration(rec.durationMS)*time.Millisecond
+			if delta < -5*time.Second || delta > 5*time.Second {
+				return fmt.Errorf("catalog duration mismatch")
+			}
 		}
 	}
 	stopWatch()
@@ -160,7 +216,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if group == nil {
 			return nil
 		}
-		return group.lead(ctx, p, t, d, observed, duration, beforePause)
+		return group.lead(ctx, p, t, d, f, observed, duration, beforePause)
 	}
 	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
@@ -172,14 +228,12 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
 		defer stopDecode()
-		started := time.Now()
 		n, err := d.play(limited, offset, duration)
-		if group != nil && limited.Err() != nil {
+		if group != nil && limited.Err() != nil && n > 0 && !d.outputStart.IsZero() {
 			next := p.state()
+			now := time.Now()
 			if next.id == t.id && next.group != "" {
-				group.carryID = t.id
-				group.carryAt = started
-				group.carryOffset = offset
+				group.bookmark = groupBookmark{id: t.id, at: now, offset: offset + min(now.Sub(d.outputStart), pcmDuration(n)), promotion: true}
 			}
 		}
 		if err == nil {
@@ -240,7 +294,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 		stopWatch()
 		<-watchDone
 	}()
-	tick := time.NewTicker(200 * time.Millisecond)
+	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	defer cancel()
 	defer p.art.replacement.Store(nil)
@@ -267,7 +321,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 				if resumeErr := p.command(ctx, "продолжи", quiet); resumeErr != nil {
 					return fmt.Errorf("output failed; native resume: %w", resumeErr)
 				}
-				return fmt.Errorf("output failed; requested native resume")
+				return fmt.Errorf("output failed (%w); requested native resume", err)
 			}
 			return p.command(ctx, "дальше", quiet)
 		}

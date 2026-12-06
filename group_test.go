@@ -42,8 +42,20 @@ func TestGroupPromotionPCM(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CAPTURE", dir)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	if e := os.WriteFile(filepath.Join(dir, "aplay"), []byte("#!/bin/sh\ncat >\"$CAPTURE/output.$$\"\n"), 0755); e != nil {
+	if e := os.WriteFile(filepath.Join(dir, "aplay"), []byte("#!/bin/sh\ncat >\"$CAPTURE/output.$$\"\ntouch \"$CAPTURE/peer-eof\"\n"), 0755); e != nil {
 		t.Fatal(e)
+	}
+	leaderOut := filepath.Join(dir, "leader")
+	const drain = `#!/bin/sh
+cat >"$CAPTURE/output.$$"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+ test ! -f "$CAPTURE/peer-eof" || exit 0
+ sleep 0.05
+done
+exit 1
+`
+	if err := os.WriteFile(leaderOut, []byte(drain), 0755); err != nil {
+		t.Fatal(err)
 	}
 	pcm := make([]byte, bytesPerSecond*4)
 	for i := range pcm {
@@ -84,11 +96,11 @@ func TestGroupPromotionPCM(t *testing.T) {
 		paused.Store(true)
 		return nil
 	}, new(nativeArtwork), new(atomic.Uint64)}
-	g := musicGroup{Self: members[0], Members: members, tls: cfg, carryID: track.id, carryAt: time.Now(), carryOffset: time.Second}
+	g := musicGroup{output: leaderOut, Self: members[0], Members: members, tls: cfg, bookmark: groupBookmark{id: track.id, at: time.Now(), offset: time.Second, promotion: true}}
 	errs := make(chan error, 3)
 	for _, ip := range members[1:] {
 		go func(ip string) {
-			f := musicGroup{Self: ip, Members: members, tls: cfg}
+			f := musicGroup{output: filepath.Join(dir, "aplay"), Self: ip, Members: members, tls: cfg}
 			dial := tls.Dialer{Config: cfg, NetDialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}}
 			ft := musicTrack{followerID: track.id, group: track.group, leader: g.Self, state: "active"}
 			fp := fullPlayer{func() musicTrack {
@@ -101,7 +113,7 @@ func TestGroupPromotionPCM(t *testing.T) {
 				raw, e := dial.DialContext(ctx, "tcp4", net.JoinHostPort(g.Self, groupPort))
 				if e == nil {
 					c := raw.(*tls.Conn)
-					e = f.receive(ctx, fp, ft, c, 0, paused.Load)
+					e = f.receive(ctx, fp, ft, c, 0, paused.Load, musicTrack{})
 					c.Close()
 					errs <- e
 					return
@@ -113,7 +125,7 @@ func TestGroupPromotionPCM(t *testing.T) {
 			}
 		}(ip)
 	}
-	if e = g.lead(ctx, p, track, d, time.Now(), 4*time.Second, func() bool { return true }); e != nil {
+	if e = g.lead(ctx, p, track, d, nil, time.Now(), 4*time.Second, func() bool { return true }); e != nil {
 		t.Fatal(e)
 	}
 	for range members[1:] {
@@ -138,5 +150,188 @@ func TestGroupPromotionPCM(t *testing.T) {
 			t.Fatal("different group frames")
 		}
 		first = data
+	}
+}
+
+func TestGroupStopAndContinueKeepsReplacementPosition(t *testing.T) {
+	now := time.Now()
+	stopped := now.Add(-84 * time.Second)
+	selected := musicTrack{id: "25319594", group: "new-session", offsetMS: 9085}
+	b := groupBookmark{id: selected.id, at: stopped, offset: 82500 * time.Millisecond, native: 9731 * time.Millisecond}
+	for _, resume := range []int64{0, now.Add(-2 * time.Second).UnixNano()} {
+		got, why, ok := b.position(selected, resume, now)
+		if !ok || why != "stopped replacement" || got != b.offset {
+			t.Fatal(got, why, ok)
+		}
+	}
+	selected.offsetMS = 0
+	if _, _, ok := b.position(selected, 0, now); ok {
+		t.Fatal("fresh request resumed old track")
+	}
+	selected.id = "other"
+	if _, _, ok := b.position(selected, now.UnixNano(), now); ok {
+		t.Fatal("resumed a different track")
+	}
+	b.promotion = true
+	selected.id = b.id
+	b.at = now.Add(-8 * time.Second)
+	if got, _, ok := b.position(selected, 0, now); !ok || got != b.offset {
+		t.Fatal("advanced during handoff", got, ok)
+	}
+}
+func TestDeviceSubsecondPauseAge(t *testing.T) {
+	now := time.Date(2026, 12, 6, 11, 6, 32, 0, time.UTC)
+	line := []byte("[1915:11293] [2026-12-06 11:06:31.493] [media] [info] [g.cpp:368] [audio stream=25319594 mark=fixture] pause (position 9085 updated 646ms ago)")
+	pos, ok := pausePosition(line, "25319594", now.Add(-time.Second), now)
+	if !ok || pos != 9731*time.Millisecond {
+		t.Fatal(pos, ok)
+	}
+}
+
+func TestReserveFollowersRejectsUnrelatedSelection(t *testing.T) {
+	cfg := testGroupTLS(t)
+	members := []string{"127.0.0.41", "127.0.0.42"}
+	leader := musicGroup{Self: members[0], Members: members, tls: cfg}
+	follower := musicGroup{Self: members[1], Members: members, tls: cfg}
+	track := musicTrack{id: "25319594", group: sessionFingerprint("fixture")}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	var state atomic.Pointer[musicTrack]
+	state.Store(&musicTrack{state: "active", id: "other"})
+	p := fullPlayer{func() musicTrack { return *state.Load() }, nil, new(nativeArtwork), new(atomic.Uint64)}
+	done := make(chan struct{})
+	go func() { defer close(done); follower.listen(ctx, p) }()
+	defer func() { cancel(); <-done }()
+	for {
+		c, err := net.DialTimeout("tcp4", net.JoinHostPort(members[1], offerPort), 40*time.Millisecond)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if !waitFor(ctx, 5*time.Millisecond) {
+			t.Fatal(err)
+		}
+	}
+	if peers := leader.offer(ctx, track); len(peers) != 0 {
+		for _, c := range peers {
+			c.Close()
+		}
+		t.Fatal("claimed another selection")
+	}
+	state.Store(&musicTrack{state: "active", leader: members[0], followerID: track.id, group: track.group})
+	peers := leader.offer(ctx, track)
+	if len(peers) != 1 {
+		t.Fatal("matching group not ready")
+	}
+	for _, c := range peers {
+		c.Close()
+	}
+}
+
+func TestReadyMarkerAcrossReads(t *testing.T) {
+	q := quasarReady{ready: make(chan struct{})}
+	for _, s := range []string{"connecting... Connec", "ted to Di", "rectiveSequencer", "Connected to DirectiveSequencer"} {
+		q.Write([]byte(s))
+	}
+	select {
+	case <-q.ready:
+	default:
+		t.Fatal("lost CLI readiness notification")
+	}
+}
+
+func TestDelayedStockPauseDoesNotStartFollowerEarly(t *testing.T) {
+	cfg := testGroupTLS(t)
+	a, b := net.Pipe()
+	server, client := tls.Server(a, cfg), tls.Client(b, cfg)
+	defer a.Close()
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	track := musicTrack{state: "active", group: "fixture", followerID: "42", leader: "127.0.0.1"}
+	p := fullPlayer{func() musicTrack { return track }, nil, new(nativeArtwork), new(atomic.Uint64)}
+	start := time.Now()
+	const delay = 4500 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		g := musicGroup{}
+		done <- g.receive(ctx, p, track, client, 0, func() bool { return time.Since(start) >= delay }, musicTrack{})
+	}()
+	server.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, e := recvGroup(server, "join"); e != nil {
+		t.Fatal(e)
+	}
+	if e := sendGroup(server, groupMessage{Op: "prepare"}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := server.Write(make([]byte, groupPrefix)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := recvGroup(server, "ready"); e != nil {
+		t.Fatal(e)
+	}
+	if time.Since(start) < delay {
+		t.Fatal("claimed hardware before stock PAUSE")
+	}
+	a.Close()
+	if e := <-done; e == nil {
+		t.Fatal("played without synchronized start")
+	}
+}
+
+func TestStoppedBookmarkOutlivesUnlinkedFile(t *testing.T) {
+	f, e := os.CreateTemp(t.TempDir(), "recording")
+	if e != nil {
+		t.Fatal(e)
+	}
+	stopped := time.Now().Add(-30 * time.Minute)
+	b := groupBookmark{id: "42", at: stopped, offset: 82 * time.Second, native: 9 * time.Second}
+	g := musicGroup{bookmark: b, cached: f}
+	g.expireRecording(musicTrack{state: "empty"}, time.Now())
+	if g.cached != nil || g.bookmark.id != "42" {
+		t.Fatal("cache and playhead have different lifetimes")
+	}
+	if _, e = f.Stat(); e == nil {
+		t.Fatal("file still open")
+	}
+	t42 := musicTrack{id: "42", group: "new", offsetMS: 9085}
+	if got, _, ok := g.bookmark.position(t42, 0, time.Now()); !ok || got != 82*time.Second {
+		t.Fatal(got, ok)
+	}
+	g.expireRecording(musicTrack{id: "43"}, time.Now())
+	if g.bookmark.id != "" {
+		t.Fatal("kept bookmark across track change")
+	}
+}
+
+func TestUnavailableMemberKeepsNativeQueue(t *testing.T) {
+	cfg := testGroupTLS(t)
+	members := []string{"127.0.0.51", "127.0.0.52", "127.0.0.53"}
+	g := musicGroup{Self: members[0], Members: members, tls: cfg}
+	track := musicTrack{id: "25319594", state: "active", group: sessionFingerprint("partial")}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	var command atomic.Bool
+	p := fullPlayer{func() musicTrack { return track }, func(context.Context, string, func() bool) error { command.Store(true); return nil }, new(nativeArtwork), new(atomic.Uint64)}
+	done := make(chan error, 1)
+	go func() {
+		done <- g.lead(ctx, p, track, nil, nil, time.Now(), 2*time.Minute, func() bool { return true })
+	}()
+	dial := tls.Dialer{Config: cfg, NetDialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(members[1])}}}
+	for {
+		c, err := dial.DialContext(ctx, "tcp4", net.JoinHostPort(g.Self, groupPort))
+		if err == nil {
+			defer c.Close()
+			if err := sendGroup(c, groupMessage{Op: "join", Track: track.id, Session: track.group}); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		if !waitFor(ctx, 5*time.Millisecond) {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err == nil || command.Load() {
+		t.Fatal("incomplete group interfered with native playback")
 	}
 }

@@ -69,6 +69,15 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 		if err == nil && !e.Initial && e.Final {
 			intent := playbackIntent(e.Transcript)
 			local := e.Source == "command"
+			switch intent {
+			case "play":
+				art.resumeAt.Store(time.Now().UnixNano())
+			case "stop":
+				art.stopAt.Store(time.Now().UnixNano())
+				art.resumeAt.Store(0)
+			case "next", "previous", "restart":
+				art.resumeAt.Store(0)
+			}
 			if intent != "" && art.replacement.Load() != nil {
 				log.Printf("Full Music: replacement control: action=%s local=%t", intent, local)
 			}

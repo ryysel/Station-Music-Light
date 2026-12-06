@@ -1,5 +1,5 @@
 name: airplay/music-light
-version: 0.2.3-group.4
+version: 0.2.3-group.9
 license: MIT
 homepage: https://github.com/ryysel/Station-Music-Light
 description: Оригинальные версии треков и подсветка в цвет обложки на поддерживаемых моделях.
@@ -8,5 +8,7 @@ depends: ["yam/luna >=0.2.32"]
 files:
   share/luna/plugins/airplay.music-light/plugin.toml: plugin.toml
   share/luna/plugins/airplay.music-light/bin/music-light: build/$YAM_TRIPLE/music-light
+  share/luna/plugins/airplay.music-light/bin/group-pcm-armhf: build/group-pcm-armhf
+  share/luna/plugins/airplay.music-light/bin/group-pcm-arm64: build/group-pcm-arm64
   share/luna/plugins/airplay.music-light/licenses/: licenses/
   share/luna/plugins/airplay.music-light/LICENSE: LICENSE

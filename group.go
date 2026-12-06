@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"log"
 	"net"
@@ -15,21 +16,28 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 )
 
 const groupLog = "/data/quasar/daemons_logs/maind.log"
 const groupPort = "18762"
 const clockSamples = 5
+
+// Native PAUSE delivery to Station 2 was observed 7.6 s after the leader.
+const groupPauseWait = 20 * time.Second
 const groupPrefix = 96000 // half a second of stereo S16LE at 48 kHz
 
 type musicGroup struct {
-	Self        string   `json:"self"`
-	Members     []string `json:"members"`
-	tls         *tls.Config
-	carryID     string
-	carryAt     time.Time
-	carryOffset time.Duration
+	use             sync.Mutex
+	output          string   // resolved from firmware ABI by default
+	Self            string   `json:"self"`
+	Members         []string `json:"members"`
+	tls             *tls.Config
+	bookmark        groupBookmark
+	cached          *os.File
+	cachedRecording recording
+	cachedDuration  time.Duration
 }
 
 func loadGroup() *musicGroup {
@@ -75,6 +83,8 @@ func (g *musicGroup) peer(host string) bool {
 
 type groupMessage struct {
 	Op, Track, Session string
+	Cover              string
+	ClockSynced        bool
 	Time, Bytes        int64
 }
 
@@ -163,8 +173,18 @@ func (g *musicGroup) gather(ctx context.Context, p fullPlayer, t musicTrack) (pe
 	return peers, nil
 }
 
-func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, observed time.Time, duration time.Duration, valid func() bool) error {
-	peers, err := g.gather(ctx, p, t)
+func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool) error {
+	var peers []*tls.Conn
+	var err error
+	if g.bookmark.id == t.id {
+		peers = g.offer(ctx, t)
+	}
+	if peers != nil {
+		log.Printf("Full Music: reserved %d group outputs before stock handoff", len(peers))
+	}
+	if peers == nil {
+		peers, err = g.gather(ctx, p, t)
+	}
 	if err != nil {
 		return err
 	}
@@ -184,11 +204,19 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		return nil
 	}
 	return p.takeOver(ctx, t, before, func(session context.Context) error {
+		if d == nil {
+			var openErr error
+			d, openErr = openRecording(session, file)
+			if openErr != nil {
+				return openErr
+			}
+			defer d.close()
+		}
 		killDecode := context.AfterFunc(session, func() { _ = d.cmd.Process.Kill() })
 		defer killDecode()
 		undo := context.AfterFunc(session, func() {
 			for _, c := range peers {
-				c.Close()
+				abortGroup(c)
 			}
 		})
 		defer undo()
@@ -196,11 +224,12 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		if source == "estimated" {
 			pos += time.Duration(t.offsetMS) * time.Millisecond
 		}
-		if g.carryID == t.id && observed.Sub(g.carryAt) < duration {
-			pos = g.carryOffset + requested.Sub(g.carryAt)
-			source = "solo replacement"
+		mark := g.bookmark
+		g.bookmark = groupBookmark{}
+		nativeOffset := pos
+		if offset, reason, ok := mark.position(t, p.art.resumeAt.Load(), time.Now()); ok {
+			pos, source = offset, reason
 		}
-		g.carryID = ""
 		if pos < 0 || pos+time.Second >= duration {
 			return errors.New("group playhead outside recording")
 		}
@@ -212,7 +241,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 			return err
 		}
 		for _, c := range peers {
-			c.SetDeadline(time.Now().Add(6 * time.Second))
+			c.SetDeadline(time.Now().Add(groupPauseWait + 8*time.Second))
 			if err := sendGroup(c, groupMessage{Op: "prepare"}); err != nil {
 				return err
 			}
@@ -220,6 +249,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 				return err
 			}
 		}
+		synced := kernelClockSynced()
 		// Each follower measures its offset to the leader immediately before start.
 		for _, c := range peers {
 			if _, err := recvGroup(c, "ready"); err != nil {
@@ -232,7 +262,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 				if _, err := recvGroup(c, "clock"); err != nil {
 					return err
 				}
-				if err := sendGroup(c, groupMessage{Op: "time", Time: time.Now().UnixNano()}); err != nil {
+				if err := sendGroup(c, groupMessage{Op: "time", Time: time.Now().UnixNano(), ClockSynced: synced}); err != nil {
 					return err
 				}
 			}
@@ -260,6 +290,8 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 				m, e := recvGroup(c, "end")
 				if e != nil || m.Bytes <= 0 {
 					if m.Op == "user-stop" {
+						p.art.stopAt.Store(time.Now().UnixNano())
+						p.art.resumeAt.Store(0)
 						p.interrupts.Add(1)
 					}
 					stop()
@@ -271,17 +303,53 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 			}(c)
 		}
 		log.Printf("Full Music: group track %s: %d stations, offset %d ms (%s)", t.id, len(peers)+1, pos.Milliseconds(), source)
-		n, err := playGroupPCM(play, start, prefix, io.TeeReader(d.pcm, io.MultiWriter(outputs...)))
+		// Do not make network delivery wait for the leader's hardware clock.
+		ahead, writer, err := os.Pipe()
 		if err != nil {
 			return err
 		}
-		if err = d.eof(); err != nil {
-			return err
-		}
-		for _, c := range peers {
-			if err = c.CloseWrite(); err != nil {
-				return err
+		_, _ = unix.FcntlInt(writer.Fd(), unix.F_SETPIPE_SZ, 128<<10)
+		defer ahead.Close()
+		transfer := make(chan error, 1)
+		go func() {
+			_, e := io.Copy(io.MultiWriter(append(outputs, writer)...), d.pcm)
+			// End the network stream when the last source frames have been
+			// distributed. Waiting for the local hardware drain here makes
+			// peers underrun while waiting to learn there is no more input.
+			if e == nil {
+				e = d.eof()
 			}
+			for _, c := range peers {
+				if e != nil {
+					abortGroup(c)
+				} else if err := c.CloseWrite(); err != nil {
+					e = err
+				}
+			}
+			writer.Close()
+			transfer <- e
+		}()
+		n, err := playGroupPCM(play, start, prefix, ahead, g.output)
+		ahead.Close()
+		if err != nil {
+			stop()
+			_ = d.cmd.Process.Kill()
+			for _, c := range peers {
+				c.SetWriteDeadline(time.Now())
+			}
+		}
+		if e := <-transfer; err == nil {
+			err = e
+		}
+		if stopped := time.Unix(0, p.art.stopAt.Load()); !stopped.Before(start) && n > 0 && ctx.Err() == nil {
+			offset := pos + min(stopped.Sub(start), pcmDuration(n))
+			if offset+time.Second < duration {
+				g.bookmark = groupBookmark{id: t.id, at: stopped, offset: offset, native: nativeOffset}
+				log.Printf("Full Music: group stop at %d ms", offset.Milliseconds())
+			}
+		}
+		if err != nil {
+			return err
 		}
 		for range peers {
 			select {

@@ -95,12 +95,13 @@ func (e *decoderEvents) Write(p []byte) (int, error) {
 // Keep a single decoder under pipe backpressure from the first playable frames
 // through the final frame. Only ALSA starts after the native pause is confirmed.
 type pcmDecoder struct {
-	cmd    *exec.Cmd
-	pipe   *os.File
-	pcm    io.Reader
-	events *decoderEvents
-	mpg    bool
-	waited bool
+	outputStart time.Time
+	cmd         *exec.Cmd
+	pipe        *os.File
+	pcm         io.Reader
+	events      *decoderEvents
+	mpg         bool
+	waited      bool
 }
 
 func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, error) {
@@ -196,6 +197,7 @@ func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (
 	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }
 	player.WaitDelay = 2 * time.Second
 	start := time.Now()
+	d.outputStart = start
 	if err := player.Run(); err != nil {
 		return count.bytes, err
 	}
@@ -224,6 +226,9 @@ func waitFor(ctx context.Context, d time.Duration) bool {
 // q cli accepts text via its interactive prompt. Recheck the selected item
 // immediately before the actual submission, not merely before starting q.
 func quasarText(parent context.Context, word string, allowed func() bool) error {
+	if word == "пауза" {
+		return quasarPause(parent, allowed)
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")

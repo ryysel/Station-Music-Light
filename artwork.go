@@ -195,6 +195,8 @@ func nativeTrack() musicTrack {
 }
 
 type nativeArtwork struct {
+	stopAt      atomic.Int64     // last explicit pause/stop (Unix nanoseconds)
+	resumeAt    atomic.Int64     // most recent explicit play; invalidated by a new transport selection
 	follower    followerPlayback // accessed only by the artwork watcher
 	color       atomic.Pointer[[3]float64]
 	replacement atomic.Pointer[musicTrack]

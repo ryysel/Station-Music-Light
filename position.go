@@ -11,7 +11,7 @@ import (
 
 // Read only the tail and only consume the timestamp, numeric track ID and
 // playhead of a pause issued during this handoff. Never log the vendor log.
-var pauseLine = regexp.MustCompile(`\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\][^\n]*?\[audio stream=([0-9]+) [^\]\n]*\] pause \(position ([0-9]+) updated ([0-9.]+)s ago\)`)
+var pauseLine = regexp.MustCompile(`\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\][^\n]*?\[audio stream=([0-9]+) [^\]\n]*\] pause \(position ([0-9]+) updated ([0-9.]+)(ms|s) ago\)`)
 
 func pausePosition(b []byte, id string, since, until time.Time) (time.Duration, bool) {
 	for _, line := range bytes.Split(b, []byte{'\n'}) {
@@ -27,9 +27,9 @@ func pausePosition(b []byte, id string, since, until time.Time) (time.Duration, 
 			continue
 		}
 		ms, e := strconv.ParseInt(string(m[3]), 10, 64)
-		age, a := strconv.ParseFloat(string(m[4]), 64)
-		if e == nil && a == nil && ms >= 0 && ms <= 20*60*1000 && age <= 3 {
-			return time.Duration(ms)*time.Millisecond + time.Duration(age*float64(time.Second)), true
+		age, a := time.ParseDuration(string(m[4]) + string(m[5]))
+		if e == nil && a == nil && ms >= 0 && ms <= 20*60*1000 && age <= 3*time.Second {
+			return time.Duration(ms)*time.Millisecond + age, true
 		}
 	}
 	return 0, false

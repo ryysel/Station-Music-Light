@@ -5,21 +5,64 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"debug/elf"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 )
 
-// Start aplay on every station before releasing the first PCM frames. The
-// same prefix and buffer geometry keep startup independent of network jitter.
-func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io.Reader) (int64, error) {
-	cmd := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000", "-B", "120000", "-F", "20000")
+// The plugin may be AArch64 even when the firmware PCM libraries are armhf.
+// Select the helper matching the firmware player, not the Go executable.
+func groupOutputPath() (string, error) {
+	aplay, err := exec.LookPath("aplay")
+	if err != nil {
+		return "", err
+	}
+	image, err := elf.Open(aplay)
+	if err != nil {
+		return "", err
+	}
+	defer image.Close()
+	arch := ""
+	switch image.Machine {
+	case elf.EM_ARM:
+		arch = "armhf"
+	case elf.EM_AARCH64:
+		arch = "arm64"
+	default:
+		return "", errors.New("unsupported firmware PCM ABI")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(self), "group-pcm-"+arch), nil
+}
+
+func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io.Reader, output string) (int64, error) {
+	var err error
+	if output == "" {
+		output, err = groupOutputPath()
+		if err != nil {
+			return 0, err
+		}
+	}
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, err
+	}
+	deadline := ts.Nano() + time.Until(start).Nanoseconds()
+	cmd := exec.CommandContext(ctx, output, strconv.FormatInt(deadline, 10))
+	cmd.Stderr = log.Writer()
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()
@@ -30,20 +73,17 @@ func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io
 	if err = cmd.Start(); err != nil {
 		return 0, err
 	}
-	if wait := time.Until(start); wait < -30*time.Millisecond || !waitFor(ctx, max(0, wait)) {
-		input.Close()
-		_ = cmd.Process.Kill()
-		cmd.Wait()
-		return 0, errors.New("group start missed")
-	}
 	reader := io.MultiReader(bytes.NewReader(prefix), stream)
 	h := sha256.New()
 	n, err := io.CopyN(io.MultiWriter(input, h), reader, bytesPerSecond)
 	if err == nil {
-		log.Printf("Full Music: group PCM first second sent to aplay: %x", h.Sum(nil))
+		log.Printf("Full Music: group first second source PCM: %x", h.Sum(nil))
 		var rest int64
 		rest, err = io.Copy(input, reader)
 		n += rest
+	}
+	if err != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	input.Close()
 	exit := cmd.Wait()
@@ -52,6 +92,13 @@ func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io
 	}
 	return n, exit
 }
+
+// Read the kernel clock discipline status without setting any time parameters.
+func kernelClockSynced() bool {
+	var clock unix.Timex
+	status, err := unix.Adjtimex(&clock)
+	return err == nil && status != 5 && clock.Status&0x0040 == 0
+} // TIME_ERROR, STA_UNSYNC
 
 func groupQuiet() bool {
 	b, e := os.ReadFile("/proc/asound/card0/pcm0p/sub0/status")
@@ -66,14 +113,18 @@ func (g *musicGroup) follow(ctx context.Context, p fullPlayer, t musicTrack) {
 	}
 	c := raw.(*tls.Conn)
 	defer c.Close()
+	if !g.use.TryLock() {
+		return
+	}
+	defer g.use.Unlock()
 	undo := context.AfterFunc(ctx, func() { c.Close() })
 	defer undo()
 	gen := p.interrupts.Load()
-	if err = g.receive(ctx, p, t, c, gen, groupQuiet); err != nil && ctx.Err() == nil {
+	if err = g.receive(ctx, p, t, c, gen, groupQuiet, musicTrack{}); err != nil && ctx.Err() == nil {
 		log.Printf("Full Music: group follower %s: %v", t.followerID, err)
 	}
 }
-func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c *tls.Conn, gen uint64, quiet func() bool) error {
+func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c *tls.Conn, gen uint64, quiet func() bool, stale musicTrack) error {
 	c.SetDeadline(time.Now().Add(48 * time.Second))
 	if err := sendGroup(c, groupMessage{Op: "join", Track: t.followerID, Session: t.group}); err != nil {
 		return err
@@ -87,9 +138,9 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	}
 	same := func() bool {
 		cur := p.state()
-		return cur.quiet() || (cur.followerID == t.followerID && cur.group == t.group && cur.leader == t.leader)
+		return cur.quiet() || (stale.followerID != "" && cur == stale) || (cur.followerID == t.followerID && cur.group == t.group && cur.leader == t.leader)
 	}
-	end := time.Now().Add(4 * time.Second)
+	end := time.Now().Add(groupPauseWait)
 	for !quiet() {
 		if time.Now().After(end) || !same() || !waitFor(ctx, 40*time.Millisecond) {
 			return errors.New("native follower did not pause")
@@ -106,7 +157,9 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	}
 	var rtt time.Duration
 	var delta time.Duration
-	for range clockSamples {
+	var lower, upper time.Duration
+	synced := kernelClockSynced()
+	for i := range clockSamples {
 		first := time.Now()
 		if err := sendGroup(c, groupMessage{Op: "clock"}); err != nil {
 			return err
@@ -116,9 +169,26 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 			return err
 		}
 		elapsed := time.Since(first)
+		high := time.Unix(0, sample.Time).Sub(first)
+		low := high - elapsed
+		synced = synced && sample.ClockSynced
+		if i == 0 {
+			lower, upper = low, high
+		} else {
+			lower = max(lower, low)
+			upper = min(upper, high)
+		}
 		if rtt == 0 || elapsed < rtt {
 			rtt = elapsed
 			delta = time.Unix(0, sample.Time).Sub(first.Add(elapsed / 2))
+		}
+	}
+	if lower <= upper {
+		delta = lower + (upper-lower)/2
+		// On disciplined clocks a zero offset consistent with every sample
+		// is preferable to a correction caused only by asymmetric Wi-Fi.
+		if synced && lower <= time.Millisecond && upper >= -time.Millisecond {
+			delta = 0
 		}
 	}
 	if rtt > 100*time.Millisecond {
@@ -149,8 +219,10 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		var activity followerPlayback
 		stopEvents := replacementLog{since: start, group: true}
 		for waitFor(play, 200*time.Millisecond) {
-			if p.interrupts.Load() != gen || stopEvents.poll(groupLog, time.Now()) == "stop" || !same() || (activity.playing(groupLog, t.followerID, time.Now()) && activity.updated.After(start)) {
-				userStop = true
+			actionStop := p.interrupts.Load() != gen || stopEvents.poll(groupLog, time.Now()) == "stop"
+			activity.playing(groupLog, t.followerID, time.Now())
+			if actionStop || !same() || (activity.id != "" && activity.updated.After(start)) {
+				userStop = actionStop
 				cancel()
 				c.SetReadDeadline(time.Now())
 				return
@@ -158,7 +230,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		}
 	}()
 	log.Printf("Full Music: group follower track %s, scheduled, clock RTT %d ms", t.followerID, rtt.Milliseconds())
-	n, err := playGroupPCM(play, start, prefix, groupReader{c})
+	n, err := playGroupPCM(play, start, prefix, groupReader{c}, g.output)
 	cancel()
 	<-done
 	c.SetWriteDeadline(time.Now().Add(time.Second))

@@ -144,6 +144,8 @@ func (p fullPlayer) watchTransport(watch, service context.Context, since time.Ti
 			continue
 		}
 		if action == "stop" {
+			p.art.stopAt.Store(time.Now().UnixNano())
+			p.art.resumeAt.Store(0)
 			p.interrupts.Add(1)
 			log.Print("Full Music: replacement control: native player pause and queue clear")
 			return lastSubmission
