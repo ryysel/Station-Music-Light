@@ -95,6 +95,9 @@ func TestStation2CoverTransitionWritesRGBAndClearsWhite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
+	if err := file.Truncate(station2LEDs * 4); err != nil {
+		t.Fatal(err)
+	}
 	out := output{model: "yandexstation_2", count: station2LEDs, fb: &framebufferLED{file: file, bytesPerPixel: 4}}
 	for _, tc := range []struct {
 		rgb  [3]float64
