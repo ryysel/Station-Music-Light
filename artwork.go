@@ -76,8 +76,9 @@ func coverAddress(path string) string {
 // Only extract the public track ID and artwork. The rest of a directive can
 // contain stream credentials; never retain or log the envelope.
 type musicTrack struct {
-	id, cover string
-	state     string // active, empty, paused, other or unknown
+	id, cover  string
+	followerID string // native group stream; never a candidate for a solo handoff
+	state      string // active, empty, paused, other or unknown
 }
 
 func (t musicTrack) quiet() bool { return t.state == "empty" || t.state == "paused" }
@@ -85,6 +86,11 @@ func (t musicTrack) quiet() bool { return t.state == "empty" || t.state == "paus
 func parseMusicTrack(data []byte) musicTrack {
 	if len(data) == 0 {
 		return musicTrack{state: "empty"}
+	}
+	directive := directiveBytes(directiveBytes(data, 1), 2)
+	payload := directiveBytes(directive, 6)
+	if string(directiveBytes(directive, 1)) == "multiroom_slave_play" {
+		return multiroomArtwork(payload)
 	}
 	var d struct {
 		Screen string `json:"screen_type"`
@@ -102,7 +108,6 @@ func parseMusicTrack(data []byte) musicTrack {
 			} `json:"glagol_metadata"`
 		} `json:"metadata"`
 	}
-	payload := directiveBytes(directiveBytes(directiveBytes(data, 1), 2), 6)
 	if json.Unmarshal(payload, &d) != nil {
 		return musicTrack{state: "unknown"}
 	}
@@ -125,6 +130,36 @@ func parseMusicTrack(data []byte) musicTrack {
 	}
 	return t
 }
+
+// A follower receives the master's playback state, not a local audio_play.
+// Its public cover drives the LEDs; it must not trigger a solo pause/aplay.
+func multiroomArtwork(payload []byte) musicTrack {
+	var d struct {
+		State  string `json:"state"`
+		Params struct {
+			Player struct {
+				State string `json:"state"`
+				Audio struct {
+					ID       json.RawMessage `json:"id"`
+					Type     string          `json:"type"`
+					Metadata struct {
+						Art string `json:"artImageUrl"`
+					} `json:"metadata"`
+				} `json:"audio"`
+			} `json:"audioParams"`
+		} `json:"multiroomParams"`
+	}
+	if json.Unmarshal(payload, &d) != nil {
+		return musicTrack{state: "unknown"}
+	}
+	player := d.Params.Player
+	id := catalogID(player.Audio.ID)
+	if id == "" || d.State != "PLAYING" || player.State != "PLAYING" || player.Audio.Type != "Track" {
+		return musicTrack{state: "other"}
+	}
+	return musicTrack{state: "active", followerID: id, cover: coverAddress(player.Audio.Metadata.Art)}
+}
+
 func nativeTrack() musicTrack {
 	const path = "/tmp/directiveSequencerState.proto"
 	info, err := os.Lstat(path)
@@ -144,6 +179,7 @@ func nativeTrack() musicTrack {
 }
 
 type nativeArtwork struct {
+	follower    followerPlayback // accessed only by the artwork watcher
 	color       atomic.Pointer[[3]float64]
 	replacement atomic.Pointer[musicTrack]
 }
@@ -156,7 +192,11 @@ func (a *nativeArtwork) coverURL() string {
 	for _, p := range paths {
 		status, _ := os.ReadFile(p)
 		if bytes.HasPrefix(status, []byte("state: RUNNING\n")) {
-			return nativeTrack().cover
+			track := nativeTrack()
+			if track.followerID != "" && !a.follower.playing("/data/quasar/daemons_logs/maind.log", track.followerID, time.Now()) {
+				return ""
+			}
+			return track.cover
 		}
 	}
 	return ""

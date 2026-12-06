@@ -11,10 +11,11 @@ import (
 	"testing"
 )
 
+func wrapField(field byte, p []byte) []byte {
+	return append(binary.AppendUvarint([]byte{field<<3 | 2}, uint64(len(p))), p...)
+}
+
 func TestStockMusicDirective(t *testing.T) {
-	wrap := func(field byte, p []byte) []byte {
-		return append(binary.AppendUvarint([]byte{field<<3 | 2}, uint64(len(p))), p...)
-	}
 	const cover = "avatars.yandex.net/get-music-content/123/album-1/%%"
 	for _, tc := range []struct {
 		screen, art  string
@@ -23,7 +24,7 @@ func TestStockMusicDirective(t *testing.T) {
 		{"Music", cover, false, true}, {"Music", cover, true, false}, {"Radio", cover, false, false}, {"Music", "example.com/a", false, false}, {"Music", "", false, false},
 	} {
 		p := []byte(fmt.Sprintf(`{"screen_type":%q,"set_pause":%t,"metadata":{"art_image_url":%q}}`, tc.screen, tc.paused, tc.art))
-		b := wrap(1, wrap(2, wrap(6, p)))
+		b := wrapField(1, wrapField(2, wrapField(6, p)))
 		want := ""
 		if tc.want {
 			want = "https://avatars.yandex.net/get-music-content/123/album-1/100x100"
@@ -34,6 +35,30 @@ func TestStockMusicDirective(t *testing.T) {
 		if parseMusicTrack(b[:len(b)-1]).cover != "" {
 			t.Fatal("accepted partial snapshot")
 		}
+	}
+}
+
+func TestMultiroomFollowerArtwork(t *testing.T) {
+	const cover = "avatars.yandex.net/get-music-content/123/album-1/%%"
+	const wantCover = "https://avatars.yandex.net/get-music-content/123/album-1/100x100"
+	for _, tc := range []struct {
+		name, action, group, player, kind, art, want string
+	}{
+		{"playing", "multiroom_slave_play", "PLAYING", "PLAYING", "Track", cover, wantCover},
+		{"paused group", "multiroom_slave_play", "PAUSED", "PLAYING", "Track", cover, ""},
+		{"paused player", "multiroom_slave_play", "PLAYING", "PAUSED", "Track", cover, ""},
+		{"prefetch", "multiroom_slave_prefetch", "PLAYING", "PLAYING", "Track", cover, ""},
+		{"non-track audio", "multiroom_slave_play", "PLAYING", "PLAYING", "Other", cover, ""},
+		{"unexpected artwork host", "multiroom_slave_play", "PLAYING", "PLAYING", "Track", "https://example.org/cover", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"state":%q,"multiroomParams":{"audioParams":{"state":%q,"audio":{"id":"42","type":%q,"metadata":{"artImageUrl":%q}}}}}`, tc.group, tc.player, tc.kind, tc.art)
+			d := append(wrapField(1, []byte(tc.action)), wrapField(6, []byte(payload))...)
+			track := parseMusicTrack(wrapField(1, wrapField(2, d)))
+			if track.cover != tc.want || track.id != "" || track.quiet() {
+				t.Fatalf("unexpected follower track: %+v", track)
+			}
+		})
 	}
 }
 
