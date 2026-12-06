@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,7 +34,14 @@ const clockSamples = 5
 const groupPauseWait = 20 * time.Second
 const groupPrefix = 96000 // half a second of stereo S16LE at 48 kHz
 
+type stoppedRecording struct {
+	mark     groupBookmark
+	revision string
+}
+
 type musicGroup struct {
+	stopped          atomic.Pointer[stoppedRecording]
+	previousStale    musicTrack
 	store            *indexStore
 	client           *http.Client
 	use              sync.Mutex
@@ -409,6 +417,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			offset := pos + min(stopped.Sub(start), pcmDuration(n))
 			if offset+time.Second < duration {
 				g.bookmark = groupBookmark{id: t.id, at: stopped, offset: offset, native: nativeOffset, session: t.group}
+				g.stopped.Store(&stoppedRecording{mark: g.bookmark, revision: recordingRevision(g.cachedRecording)})
 				log.Printf("Full Music: group stop at %d ms", offset.Milliseconds())
 			}
 		}

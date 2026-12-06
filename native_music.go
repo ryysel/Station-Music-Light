@@ -344,6 +344,9 @@ func (s *nativeSong) play(ctx context.Context, when time.Time, offset, duration 
 		case 4, 5:
 			s.last = max(s.last, v.pos)
 			s.final = true
+			if v.state == 5 && !s.start.IsZero() && s.last+2*time.Second >= duration && time.Since(s.start)+time.Second >= duration-offset && musicEnded(ctx, "/data/quasar/daemons_logs/mediad.log", s.id, s.start) {
+				return nil
+			}
 			return errMusicSuperseded
 		case 6:
 			s.last = max(s.last, v.pos)
@@ -388,9 +391,10 @@ func rememberNative(id string) error {
 }
 
 // The common deadline is the output time, not the time to enqueue a track.
-// On Station 2 the stock mixer keeps one hardware buffer ahead of output.
+// Two periods of the negotiated buffer are not part of the measured lead
+// on Station 2 (verified against the other members' decoded PCM).
 func musicBufferTime(params string) time.Duration {
-	var rate, frames int64
+	var rate, frames, period int64
 	for _, line := range strings.Split(params, "\n") {
 		k, v, ok := strings.Cut(line, ":")
 		if !ok {
@@ -405,10 +409,15 @@ func musicBufferTime(params string) time.Duration {
 			rate, _ = strconv.ParseInt(parts[0], 10, 32)
 		case "buffer_size":
 			frames, _ = strconv.ParseInt(parts[0], 10, 32)
+		case "period_size":
+			period, _ = strconv.ParseInt(parts[0], 10, 32)
 		}
 	}
 	if rate < 22050 || rate > 192000 || frames <= 0 {
 		return 0
+	}
+	if period > 0 && 2*period < frames {
+		frames -= 2 * period
 	}
 	d := time.Duration(frames) * time.Second / time.Duration(rate)
 	if d > 300*time.Millisecond {

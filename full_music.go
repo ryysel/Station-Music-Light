@@ -52,6 +52,16 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		}
 		t := p.state()
 		if group != nil && group.use.TryLock() {
+			// A reservation can render a real new group while Quasar still
+			// exposes the preceding, already-paused follower snapshot.
+			if group.previousStale.followerID != "" && t == group.previousStale {
+				group.use.Unlock()
+				continue
+			}
+			group.previousStale = musicTrack{}
+			if old := group.stopped.Load(); old != nil && ((t.id != "" && t.id != old.mark.id) || (t.followerID != "" && t.followerID != old.mark.id)) {
+				group.stopped.Store(nil)
+			}
 			group.expireRecording(t, time.Now())
 			prev := group.previousFollower
 			if (t.id != "" && t.id != prev.followerID) || (t.followerID != "" && (t.followerID != prev.followerID || t.group != prev.group || t.leader != prev.leader)) {
@@ -129,6 +139,9 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	if group != nil && group.previousFollower.followerID == t.id {
 		if b, ok := group.previousPosition(ctx, t, rec); ok {
+			if group.cachedRecording != rec {
+				group.forgetRecording()
+			}
 			group.bookmark = b
 			group.cachedRecording = rec
 			log.Printf("Full Music: previous leader stopped track %s at %d ms", t.id, b.offset.Milliseconds())

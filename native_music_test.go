@@ -45,7 +45,7 @@ func TestNativeMixerBufferTime(t *testing.T) {
 	for _, tc := range []struct {
 		params string
 		want   time.Duration
-	}{{"rate: 48000 (48000/1)\nbuffer_size: 7680\n", 160 * time.Millisecond}, {"closed", 0}, {"rate: 0\nbuffer_size: 7680", 0}, {"rate: 48000\nbuffer_size: 2000000", 0}} {
+	}{{"rate: 48000 (48000/1)\nbuffer_size: 7680\n", 160 * time.Millisecond}, {"rate: 48000 (48000/1)\nperiod_size: 960\nbuffer_size: 7680\n", 120 * time.Millisecond}, {"closed", 0}, {"rate: 0\nbuffer_size: 7680", 0}, {"rate: 48000\nbuffer_size: 2000000", 0}} {
 		if got := musicBufferTime(tc.params); got != tc.want {
 			t.Fatal(got)
 		}

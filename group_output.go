@@ -262,6 +262,10 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		}
 	}()
 	log.Printf("Full Music: group follower track %s, scheduled, clock RTT %d ms", t.followerID, rtt.Milliseconds())
+	// Once this group has started, our previous leadership bookmark can
+	// never stand in for the position of this new session.
+	g.bookmark = groupBookmark{}
+	g.previousStale = stale
 	g.previousFollower = t
 	var n int64
 	if native != nil {
@@ -276,6 +280,20 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	c.SetWriteDeadline(time.Now().Add(time.Second))
 	if userStop {
 		_ = sendGroup(c, groupMessage{Op: "user-stop"})
+		if g.store != nil {
+			if idx := g.store.current.Load(); idx != nil {
+				if rec, ok := (*idx)[t.followerID]; ok && recordingRevision(rec) == prep.Revision {
+					if mark, ok := g.previousPosition(ctx, musicTrack{id: t.followerID}, rec); ok {
+						if g.cachedRecording != rec {
+							g.forgetRecording()
+						}
+						g.cachedRecording = rec
+						g.bookmark = mark
+						log.Printf("Full Music: follower confirmed stop at %d ms", mark.offset.Milliseconds())
+					}
+				}
+			}
+		}
 		return nil
 	}
 	if err != nil {
@@ -288,6 +306,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		return err
 	}
 	g.previousFollower = musicTrack{}
+	g.previousStale = musicTrack{}
 	log.Printf("Full Music: group follower %s finished (%d bytes)", t.followerID, n)
 	return nil
 }

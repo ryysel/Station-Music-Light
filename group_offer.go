@@ -117,17 +117,22 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 			if _, err = hex.DecodeString(m.Session); err != nil {
 				return
 			}
+			// The old leader can already be reserving an output as a follower.
+			// Its immutable stopped position must still be readable then.
+			if m.Op == "position" {
+				saved := g.stopped.Load()
+				if saved != nil && saved.mark.id == m.Track && saved.mark.session == m.Session && saved.revision == m.Revision {
+					b := saved.mark
+					_ = sendGroup(c, groupMessage{Op: "position", Track: b.id, Session: b.session, Time: b.at.UnixNano(), OffsetMS: b.offset.Milliseconds(), NativeMS: b.native.Milliseconds()})
+				} else {
+					_ = sendGroup(c, groupMessage{Op: "no-position"})
+				}
+				return
+			}
 			if !g.use.TryLock() {
 				return
 			}
 			defer g.use.Unlock()
-			if m.Op == "position" {
-				b := g.bookmark
-				if b.id == m.Track && b.session == m.Session && !b.promotion && m.Revision == recordingRevision(g.cachedRecording) {
-					_ = sendGroup(c, groupMessage{Op: "position", Track: b.id, Session: b.session, Time: b.at.UnixNano(), OffsetMS: b.offset.Milliseconds(), NativeMS: b.native.Milliseconds()})
-				}
-				return
-			}
 			if m.Op != "offer" {
 				return
 			}
@@ -168,8 +173,26 @@ func recordingRevision(r recording) string {
 	return sessionFingerprint(fmt.Sprintf("%s:%d", r.url, r.durationMS))
 }
 func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec recording) (groupBookmark, bool) {
+	if g.previousFollower.followerID != t.id || !g.peer(g.previousFollower.leader) {
+		return groupBookmark{}, false
+	}
+	// The local output may be quiet before the leader finishes cancelling
+	// its renderer and freezes the group's final position.
+	budget, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
+	defer cancel()
+	revision := recordingRevision(rec)
+	for {
+		if b, ok := g.fetchPosition(budget, t.id, revision); ok {
+			return b, true
+		}
+		if !waitFor(budget, 140*time.Millisecond) {
+			return groupBookmark{}, false
+		}
+	}
+}
+func (g *musicGroup) fetchPosition(ctx context.Context, id, revision string) (groupBookmark, bool) {
 	prev := g.previousFollower
-	if prev.followerID != t.id || !g.peer(prev.leader) || prev.group == "" {
+	if prev.followerID != id || !g.peer(prev.leader) || prev.group == "" {
 		return groupBookmark{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -182,12 +205,12 @@ func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec rec
 	defer raw.Close()
 	deadline, _ := ctx.Deadline()
 	raw.SetDeadline(deadline)
-	if sendGroup(raw, groupMessage{Op: "position", Track: t.id, Session: prev.group, Revision: recordingRevision(rec)}) != nil {
+	if sendGroup(raw, groupMessage{Op: "position", Track: id, Session: prev.group, Revision: revision}) != nil {
 		return groupBookmark{}, false
 	}
 	m, err := recvGroup(raw, "position")
-	if err != nil || m.Track != t.id || m.Session != prev.group || m.Time <= 0 || m.OffsetMS <= 0 || m.OffsetMS >= 20*60*1000 || m.NativeMS < 0 || m.NativeMS >= 20*60*1000 {
+	if err != nil || m.Track != id || m.Session != prev.group || m.Time <= 0 || m.OffsetMS <= 0 || m.OffsetMS >= 20*60*1000 || m.NativeMS < 0 || m.NativeMS >= 20*60*1000 {
 		return groupBookmark{}, false
 	}
-	return groupBookmark{id: t.id, transferred: true, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
+	return groupBookmark{id: id, transferred: true, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
 }

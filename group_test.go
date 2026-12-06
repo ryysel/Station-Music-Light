@@ -343,6 +343,10 @@ func TestPreviousLeaderSharesOnlyStoppedSessionAndRecording(t *testing.T) {
 	rec := recording{"fixture", 200000}
 	session := sessionFingerprint("original")
 	leader := musicGroup{Self: members[0], Members: members, tls: cfg, cachedRecording: rec, bookmark: groupBookmark{id: "25319594", session: session, at: now.Add(-4 * time.Second), offset: 52574 * time.Millisecond, native: 10 * time.Second}}
+	leader.stopped.Store(&stoppedRecording{mark: leader.bookmark, revision: recordingRevision(rec)})
+	// Reserving an output must not make the previous leader's position vanish.
+	leader.use.Lock()
+	defer leader.use.Unlock()
 	mini := musicGroup{Self: members[1], Members: members, tls: cfg, previousFollower: musicTrack{followerID: "25319594", leader: members[0], group: session}}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	done := make(chan struct{})
