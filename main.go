@@ -163,6 +163,16 @@ func run(ctx context.Context, l luna) {
 	if lights.fb != nil {
 		defer lights.fb.Close()
 	}
+	var palette *stationPalette
+	if lights.fb != nil {
+		palette = discoverPalette()
+		defer func() {
+			if palette != nil {
+				palette.nextCheck = time.Time{}
+				_ = palette.update(context.Background(), nil)
+			}
+		}()
+	}
 	var mix playbackMix
 	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
 		mix, _ = parsePlaybackMix(string(conf))
@@ -190,6 +200,22 @@ func run(ctx context.Context, l luna) {
 				lit = nil
 			}
 			rgb := art.color.Load()
+			if palette != nil {
+				// During native music let Quasar render the cover hue itself.
+				// It can immediately overlay listening, calls or notifications.
+				var nativeColor *[3]float64
+				if replacement == nil && rgb != nil && mix.pcm != "" && idleUntil.Load() > time.Now().UnixNano() && mix.stockPlayerAlone() {
+					nativeColor = rgb
+				}
+				_ = palette.update(ctx, nativeColor)
+				if nativeColor != nil && palette.active {
+					if owned {
+						_ = lights.off(ctx)
+						owned = false
+					}
+					continue
+				}
+			}
 			if idleUntil.Load() <= time.Now().UnixNano() {
 				if lights.fb != nil && owned && lights.off(ctx) != nil {
 					continue
