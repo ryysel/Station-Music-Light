@@ -335,3 +335,45 @@ func TestUnavailableMemberKeepsNativeQueue(t *testing.T) {
 		t.Fatal("incomplete group interfered with native playback")
 	}
 }
+
+func TestPreviousLeaderSharesOnlyStoppedSessionAndRecording(t *testing.T) {
+	cfg := testGroupTLS(t)
+	members := []string{"127.0.0.61", "127.0.0.62"}
+	now := time.Now()
+	rec := recording{"fixture", 200000}
+	session := sessionFingerprint("original")
+	leader := musicGroup{Self: members[0], Members: members, tls: cfg, cachedRecording: rec, bookmark: groupBookmark{id: "25319594", session: session, at: now.Add(-4 * time.Second), offset: 52574 * time.Millisecond, native: 10 * time.Second}}
+	mini := musicGroup{Self: members[1], Members: members, tls: cfg, previousFollower: musicTrack{followerID: "25319594", leader: members[0], group: session}}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	done := make(chan struct{})
+	go func() { defer close(done); leader.listen(ctx, fullPlayer{}) }()
+	defer func() { cancel(); <-done }()
+	t2 := musicTrack{id: "25319594", group: sessionFingerprint("resumed")}
+	var mark groupBookmark
+	for {
+		var ok bool
+		mark, ok = mini.previousPosition(ctx, t2, rec)
+		if ok {
+			break
+		}
+		if !waitFor(ctx, 5*time.Millisecond) {
+			t.Fatal("former follower did not obtain stopped position")
+		}
+	}
+	for _, g := range []string{t2.group, ""} {
+		t2.group = g
+		if p, _, ok := mark.position(t2, now.UnixNano(), time.Now()); !ok || p != 52574*time.Millisecond {
+			t.Fatal(p, ok)
+		}
+		if _, _, ok := mark.position(t2, 0, time.Now()); ok {
+			t.Fatal("fresh title resumed")
+		}
+	}
+	if _, ok := mini.previousPosition(ctx, t2, recording{"revised", 200000}); ok {
+		t.Fatal("accepted revised recording")
+	}
+	mini.previousFollower.group = sessionFingerprint("other")
+	if _, ok := mini.previousPosition(ctx, t2, rec); ok {
+		t.Fatal("accepted another session")
+	}
+}

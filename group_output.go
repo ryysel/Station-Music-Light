@@ -230,6 +230,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		}
 	}()
 	log.Printf("Full Music: group follower track %s, scheduled, clock RTT %d ms", t.followerID, rtt.Milliseconds())
+	g.previousFollower = t
 	n, err := playGroupPCM(play, start, prefix, groupReader{c}, g.output)
 	cancel()
 	<-done
@@ -247,6 +248,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	if err = sendGroup(c, groupMessage{Op: "end", Bytes: n}); err != nil {
 		return err
 	}
+	g.previousFollower = musicTrack{}
 	log.Printf("Full Music: group follower %s finished (%d bytes)", t.followerID, n)
 	return nil
 }

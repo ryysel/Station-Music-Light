@@ -9,6 +9,7 @@ type groupBookmark struct {
 	at             time.Time
 	offset, native time.Duration
 	promotion      bool
+	session        string // native group in which this position was frozen
 }
 
 func pcmDuration(n int64) time.Duration {
@@ -17,7 +18,7 @@ func pcmDuration(n int64) time.Duration {
 
 func (b groupBookmark) position(t musicTrack, resumeAt int64, now time.Time) (time.Duration, string, bool) {
 	age := now.Sub(b.at)
-	if b.id == "" || t.id != b.id || t.group == "" || age < 0 {
+	if b.id == "" || t.id != b.id || (t.group == "" && (b.promotion || b.session == "")) || age < 0 {
 		return 0, "", false
 	}
 	if b.promotion {
@@ -40,7 +41,7 @@ func (g *musicGroup) forgetRecording() {
 }
 func (g *musicGroup) expireRecording(t musicTrack, now time.Time) {
 	b := g.bookmark
-	if b.id == "" || (b.promotion && now.Sub(b.at) > 45*time.Second) || (t.id != "" && t.id != b.id) || t.followerID != "" {
+	if b.id == "" || (b.promotion && now.Sub(b.at) > 45*time.Second) || (t.id != "" && t.id != b.id) || (t.followerID != "" && (t.followerID != b.id || t.group != b.session)) {
 		g.forgetRecording()
 		g.bookmark = groupBookmark{}
 		return

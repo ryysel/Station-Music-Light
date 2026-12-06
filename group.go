@@ -29,15 +29,16 @@ const groupPauseWait = 20 * time.Second
 const groupPrefix = 96000 // half a second of stereo S16LE at 48 kHz
 
 type musicGroup struct {
-	use             sync.Mutex
-	output          string   // resolved from firmware ABI by default
-	Self            string   `json:"self"`
-	Members         []string `json:"members"`
-	tls             *tls.Config
-	bookmark        groupBookmark
-	cached          *os.File
-	cachedRecording recording
-	cachedDuration  time.Duration
+	use              sync.Mutex
+	output           string   // resolved from firmware ABI by default
+	Self             string   `json:"self"`
+	Members          []string `json:"members"`
+	tls              *tls.Config
+	bookmark         groupBookmark
+	previousFollower musicTrack // last group stream actually played on this member
+	cached           *os.File
+	cachedRecording  recording
+	cachedDuration   time.Duration
 }
 
 func loadGroup() *musicGroup {
@@ -86,6 +87,8 @@ type groupMessage struct {
 	Cover              string
 	ClockSynced        bool
 	Time, Bytes        int64
+	OffsetMS, NativeMS int64
+	Revision           string
 }
 
 // Length prefix separates small control records from lossless PCM on the same connection.
@@ -114,7 +117,7 @@ func recvGroup(r io.Reader, op string) (groupMessage, error) {
 	if e != nil {
 		return m, e
 	}
-	if json.Unmarshal(b, &m) != nil || m.Op != op {
+	if json.Unmarshal(b, &m) != nil || (op != "" && m.Op != op) {
 		return m, fmt.Errorf("expected group %s", op)
 	}
 	return m, nil
@@ -344,7 +347,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		if stopped := time.Unix(0, p.art.stopAt.Load()); !stopped.Before(start) && n > 0 && ctx.Err() == nil {
 			offset := pos + min(stopped.Sub(start), pcmDuration(n))
 			if offset+time.Second < duration {
-				g.bookmark = groupBookmark{id: t.id, at: stopped, offset: offset, native: nativeOffset}
+				g.bookmark = groupBookmark{id: t.id, at: stopped, offset: offset, native: nativeOffset, session: t.group}
 				log.Printf("Full Music: group stop at %d ms", offset.Milliseconds())
 			}
 		}

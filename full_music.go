@@ -45,8 +45,13 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		case <-poll.C:
 		}
 		t := p.state()
-		if group != nil {
+		if group != nil && group.use.TryLock() {
 			group.expireRecording(t, time.Now())
+			prev := group.previousFollower
+			if (t.id != "" && t.id != prev.followerID) || (t.followerID != "" && (t.followerID != prev.followerID || t.group != prev.group || t.leader != prev.leader)) {
+				group.previousFollower = musicTrack{}
+			}
+			group.use.Unlock()
 		}
 		if t.state == "unknown" {
 			continue
@@ -112,9 +117,17 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if !ok || p.state().id != t.id {
 		return nil
 	}
-	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || t.group == "") {
+	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || (t.group == "" && group.bookmark.session == "")) {
 		group.bookmark = groupBookmark{}
 		group.forgetRecording()
+	}
+	if group != nil && group.previousFollower.followerID == t.id {
+		if b, ok := group.previousPosition(ctx, t, rec); ok {
+			group.bookmark = b
+			group.cachedRecording = rec
+			log.Printf("Full Music: previous leader stopped track %s at %d ms", t.id, b.offset.Milliseconds())
+		}
+		group.previousFollower = musicTrack{}
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -220,6 +233,12 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
+		if group != nil {
+			if pos, why, ok := group.bookmark.position(t, p.art.resumeAt.Load(), time.Now()); ok {
+				offset, source = pos, why
+			}
+			group.bookmark = groupBookmark{}
+		}
 		if offset >= duration {
 			return fmt.Errorf("native position exceeds recording duration")
 		}

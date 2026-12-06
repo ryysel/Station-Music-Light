@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -109,7 +110,7 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 			undo := context.AfterFunc(ctx, func() { abortGroup(c) })
 			defer undo()
 			c.SetDeadline(time.Now().Add(time.Second))
-			m, err := recvGroup(c, "offer")
+			m, err := recvGroup(c, "")
 			if err != nil || !numericID.MatchString(m.Track) || len(m.Session) != 64 {
 				return
 			}
@@ -120,6 +121,16 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 				return
 			}
 			defer g.use.Unlock()
+			if m.Op == "position" {
+				b := g.bookmark
+				if b.id == m.Track && b.session == m.Session && !b.promotion && m.Revision == recordingRevision(g.cachedRecording) {
+					_ = sendGroup(c, groupMessage{Op: "position", Track: b.id, Session: b.session, Time: b.at.UnixNano(), OffsetMS: b.offset.Milliseconds(), NativeMS: b.native.Milliseconds()})
+				}
+				return
+			}
+			if m.Op != "offer" {
+				return
+			}
 			cur := p.state()
 			same := cur.group == m.Session && cur.followerID == m.Track && cur.leader == host
 			var stale musicTrack
@@ -148,4 +159,35 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 			}
 		}()
 	}
+}
+
+// A follower that becomes the next leader asks the previous leader for its
+// frozen playhead. The old native session and recording revision must match;
+// a new request for the same title still has to pass bookmark.position.
+func recordingRevision(r recording) string {
+	return sessionFingerprint(fmt.Sprintf("%s:%d", r.url, r.durationMS))
+}
+func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec recording) (groupBookmark, bool) {
+	prev := g.previousFollower
+	if prev.followerID != t.id || !g.peer(prev.leader) || prev.group == "" {
+		return groupBookmark{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	dial := tls.Dialer{Config: g.tls, NetDialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(g.Self)}}}
+	raw, err := dial.DialContext(ctx, "tcp4", net.JoinHostPort(prev.leader, offerPort))
+	if err != nil {
+		return groupBookmark{}, false
+	}
+	defer raw.Close()
+	deadline, _ := ctx.Deadline()
+	raw.SetDeadline(deadline)
+	if sendGroup(raw, groupMessage{Op: "position", Track: t.id, Session: prev.group, Revision: recordingRevision(rec)}) != nil {
+		return groupBookmark{}, false
+	}
+	m, err := recvGroup(raw, "position")
+	if err != nil || m.Track != t.id || m.Session != prev.group || m.Time <= 0 || m.OffsetMS <= 0 || m.OffsetMS >= 20*60*1000 || m.NativeMS < 0 || m.NativeMS >= 20*60*1000 {
+		return groupBookmark{}, false
+	}
+	return groupBookmark{id: t.id, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
 }
