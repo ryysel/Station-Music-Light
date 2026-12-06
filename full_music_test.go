@@ -104,7 +104,7 @@ func TestNativePlaybackUntouchedOnFailure(t *testing.T) {
 			})}
 			track := musicTrack{state: "active", id: "42"}
 			p := fullPlayer{func() musicTrack { return track }, func(context.Context, string, func() bool) error { t.Fatal("touched native playback"); return nil }, &nativeArtwork{}, &atomic.Uint64{}}
-			_ = p.replace(context.Background(), c, &store, track)
+			_ = p.replace(context.Background(), c, &store, track, nil)
 			if p.art.replacement.Load() != nil {
 				t.Fatal("claimed lights on failure")
 			}
@@ -188,7 +188,7 @@ func TestSkipCancelsPreparation(t *testing.T) {
 		return nil, req.Context().Err()
 	})}
 	p := fullPlayer{func() musicTrack { return *current.Load() }, func(context.Context, string, func() bool) error { t.Fatal("paused after a skip"); return nil }, &nativeArtwork{}, &atomic.Uint64{}}
-	if err := p.replace(ctx, client, &store, track); err != nil || ctx.Err() != nil || store.current.Load() == nil {
+	if err := p.replace(ctx, client, &store, track, nil); err != nil || ctx.Err() != nil || store.current.Load() == nil {
 		t.Fatalf("skip failed to cancel just the old recording: %v, parent: %v", err, ctx.Err())
 	}
 }

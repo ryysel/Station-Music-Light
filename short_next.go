@@ -15,7 +15,7 @@ import (
 // a player request or publishing a command to Luna. Only match the SDK's own
 // spotter event, never arbitrary transcripts or song metadata.
 var shortNextLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[command_spotter_capability\.cpp:\d+\] Command phrase spotted: дальше$`)
-var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause\.activation|clear_queue\.activation) via ([A-Za-z0-9_]+)(?: |$)`)
+var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause(?:\.activation)?|clear_queue(?:\.activation)?) via ([A-Za-z0-9_]+)(?:[, ]|$)`)
 
 type logCursor struct {
 	info   os.FileInfo
@@ -68,7 +68,7 @@ type replacementLog struct {
 	active, rotated               logCursor
 	since, hit, suppressNextUntil time.Time
 	request, pause, clear         time.Time
-	voice                         bool
+	stopRequest, group            bool
 }
 
 func (s *replacementLog) poll(path string, now time.Time) string {
@@ -95,18 +95,18 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 		}
 		route, handler := string(match[2]), string(match[3])
 		switch route {
-		case "player_pause.activation":
+		case "player_pause", "player_pause.activation":
 			if handler == "LegacyPlayerDirectiveHandler" && ts.After(s.pause) {
 				s.pause = ts
 			}
-		case "clear_queue.activation":
+		case "clear_queue", "clear_queue.activation":
 			if handler == "AliceCapability" && ts.After(s.clear) {
 				s.clear = ts
 			}
 		default:
 			if ts.After(s.request) {
 				s.request = ts
-				s.voice = route == "listen.VOICE_INPUT"
+				s.stopRequest = route == "listen.VOICE_INPUT" || (s.group && route == "alice_request.TEXT_INPUT" && handler == "AliceCapability")
 			}
 		}
 	}
@@ -116,9 +116,10 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 	}
 	// The native queue was already paused by our handoff. A fresh voice request
 	// followed by the firmware's pause + clear pair is a new stop, even if the
-	// final transcript never reaches the plugin. Never use our own TEXT_INPUT,
+	// final transcript never reaches the plugin. Group text requests are eligible
+	// only after the handoff has completed. Never use the triggering pause,
 	// a lone pause, or an earlier replacement's log records as a stop signal.
-	if s.voice && !s.pause.Before(s.request) && !s.clear.Before(s.request) &&
+	if s.stopRequest && !s.pause.Before(s.request) && !s.clear.Before(s.request) &&
 		s.pause.Sub(s.clear).Abs() <= 250*time.Millisecond && s.pause.Sub(s.request) <= 10*time.Second &&
 		now.Sub(s.clear) >= 0 && now.Sub(s.clear) < 4*time.Second {
 		return "stop"
@@ -133,6 +134,9 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 func (p fullPlayer) watchTransport(watch, service context.Context, since time.Time, quiet func() bool) time.Time {
 	const path = "/data/quasar/daemons_logs/maind.log"
 	events := replacementLog{since: since}
+	if t := p.art.replacement.Load(); t != nil {
+		events.group = t.group != ""
+	}
 	var lastSubmission time.Time
 	for waitFor(watch, 200*time.Millisecond) {
 		action := events.poll(path, time.Now())

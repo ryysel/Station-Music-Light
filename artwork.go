@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -76,9 +78,19 @@ func coverAddress(path string) string {
 // Only extract the public track ID and artwork. The rest of a directive can
 // contain stream credentials; never retain or log the envelope.
 type musicTrack struct {
-	id, cover  string
-	followerID string // native group stream; never a candidate for a solo handoff
-	state      string // active, empty, paused, other or unknown
+	id, cover     string
+	group, leader string
+	offsetMS      int64
+	followerID    string // native group stream; never a candidate for a solo handoff
+	state         string // active, empty, paused, other or unknown
+}
+
+func sessionFingerprint(token string) string {
+	if token == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
 }
 
 func (t musicTrack) quiet() bool { return t.state == "empty" || t.state == "paused" }
@@ -94,9 +106,11 @@ func parseMusicTrack(data []byte) musicTrack {
 	}
 	var d struct {
 		Screen string `json:"screen_type"`
+		Token  string `json:"multiroom_token"`
 		Paused *bool  `json:"set_pause"`
 		Stream struct {
-			ID json.RawMessage `json:"id"`
+			ID       json.RawMessage `json:"id"`
+			OffsetMS int64           `json:"offset_ms"`
 		} `json:"stream"`
 		Metadata struct {
 			Art    string `json:"art_image_url"`
@@ -117,7 +131,7 @@ func parseMusicTrack(data []byte) musicTrack {
 	if d.Paused != nil && *d.Paused {
 		return musicTrack{state: "paused"}
 	}
-	t := musicTrack{state: "active"}
+	t := musicTrack{state: "active", group: sessionFingerprint(d.Token), offsetMS: d.Stream.OffsetMS}
 	t.cover = coverAddress(d.Metadata.Art)
 	if t.cover == "" {
 		t.cover = coverAddress(d.Metadata.Glagol.Music.Cover)
@@ -136,6 +150,8 @@ func parseMusicTrack(data []byte) musicTrack {
 func multiroomArtwork(payload []byte) musicTrack {
 	var d struct {
 		State  string `json:"state"`
+		Token  string `json:"multiroomToken"`
+		Leader string `json:"netAudioClockHost"`
 		Params struct {
 			Player struct {
 				State string `json:"state"`
@@ -157,7 +173,7 @@ func multiroomArtwork(payload []byte) musicTrack {
 	if id == "" || d.State != "PLAYING" || player.State != "PLAYING" || player.Audio.Type != "Track" {
 		return musicTrack{state: "other"}
 	}
-	return musicTrack{state: "active", followerID: id, cover: coverAddress(player.Audio.Metadata.Art)}
+	return musicTrack{state: "active", followerID: id, group: sessionFingerprint(d.Token), leader: d.Leader, cover: coverAddress(player.Audio.Metadata.Art)}
 }
 
 func nativeTrack() musicTrack {

@@ -90,3 +90,19 @@ func TestNativeVoiceStopDuringReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupTextStopFromDeviceLog(t *testing.T) {
+	start := time.Date(2026, 12, 6, 10, 53, 3, 0, time.UTC)
+	const data = `[2098:2131] [2026-12-06 10:53:14.256] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (x)alice_request.TEXT_INPUT via AliceCapability, vins=fixture
+[2098:2131] [2026-12-06 10:53:14.938] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (y)player_pause via LegacyPlayerDirectiveHandler, vins=fixture
+[2098:2131] [2026-12-06 10:53:14.939] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (z)clear_queue via AliceCapability, vins=fixture
+`
+	path := filepath.Join(t.TempDir(), "maind.log")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := replacementLog{group: true, since: start}
+	if got := s.poll(path, start.Add(12*time.Second)); got != "stop" {
+		t.Fatalf("stop ignored: %q", got)
+	}
+}

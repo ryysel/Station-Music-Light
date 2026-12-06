@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -24,20 +25,39 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
 	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
-	last := p.state().id
+	group := loadGroup()
+	selected := p.state()
+	last, lastGroup := selected.id, selected.group
+	var follower followerPlayback
+	var nextJoin time.Time
 	for waitFor(ctx, 250*time.Millisecond) {
 		t := p.state()
 		if t.state == "unknown" {
 			continue
 		}
+		if group != nil && t.followerID != "" && t.group != "" && group.peer(t.leader) && !time.Now().Before(nextJoin) {
+			// Only the leader selects/decodes the replacement. A follower can join
+			// before its catalogue has loaded or before the first log heartbeat.
+			live := follower.playing(groupLog, t.followerID, time.Now())
+			if !live {
+				if info, err := os.Stat("/tmp/directiveSequencerState.proto"); err == nil {
+					age := time.Since(info.ModTime())
+					live = age >= 0 && age < 35*time.Second && !groupQuiet()
+				}
+			}
+			if live {
+				group.follow(ctx, p, t)
+			}
+			nextJoin = time.Now().Add(time.Second)
+		}
 		if t.id == "" {
 			last = ""
 			continue
 		}
-		if t.id == last {
+		if t.id == last && t.group == lastGroup {
 			continue
 		}
-		last = t.id
+		last, lastGroup = t.id, t.group
 		index := store.current.Load()
 		if index == nil {
 			continue
@@ -45,12 +65,12 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		if _, ok := (*index)[t.id]; !ok {
 			continue
 		}
-		if err := p.replace(ctx, client, &store, t); err != nil && ctx.Err() == nil {
+		if err := p.replace(ctx, client, &store, t, group); err != nil && ctx.Err() == nil {
 			log.Printf("Full Music: track %s: %v", t.id, err)
 		}
 	}
 }
-func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack) error {
+func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack, group *musicGroup) error {
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
 	observed := time.Now()
@@ -72,7 +92,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer close(watchDone)
 		for waitFor(watch, 250*time.Millisecond) {
 			current := p.state()
-			if p.interrupts.Load() != generation || (current.state != "unknown" && current.id != t.id) {
+			if p.interrupts.Load() != generation || (current.state != "unknown" && (current.id != t.id || current.group != t.group)) {
 				cancel()
 				return
 			}
@@ -135,7 +155,13 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		return nil
 	}
 	requested := time.Now()
-	beforePause := func() bool { requested = time.Now(); return valid() }
+	beforePause := func() bool { requested = time.Now(); return valid() && p.state().group == t.group }
+	if t.group != "" {
+		if group == nil {
+			return nil
+		}
+		return group.lead(ctx, p, t, d, observed, duration, beforePause)
+	}
 	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if offset >= duration {
@@ -146,7 +172,16 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
 		defer stopDecode()
+		started := time.Now()
 		n, err := d.play(limited, offset, duration)
+		if group != nil && limited.Err() != nil {
+			next := p.state()
+			if next.id == t.id && next.group != "" {
+				group.carryID = t.id
+				group.carryAt = started
+				group.carryOffset = offset
+			}
+		}
 		if err == nil {
 			log.Printf("Full Music: track %s: replacement finished (%d output bytes)", t.id, n)
 		}
