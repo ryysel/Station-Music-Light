@@ -15,7 +15,7 @@ import (
 // a player request or publishing a command to Luna. Only match the SDK's own
 // spotter event, never arbitrary transcripts or song metadata.
 var shortNextLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[command_spotter_capability\.cpp:\d+\] Command phrase spotted: дальше$`)
-var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause(?:\.activation)?|clear_queue(?:\.activation)?) via ([A-Za-z0-9_]+)(?:[, ]|$)`)
+var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause(?:\.activation)?|clear_queue(?:\.activation)?|playback_pause|audio_stop) via ([A-Za-z0-9_]+)(?:[, ]|$)`)
 
 type logCursor struct {
 	info   os.FileInfo
@@ -68,6 +68,7 @@ type replacementLog struct {
 	active, rotated               logCursor
 	since, hit, suppressNextUntil time.Time
 	request, pause, clear         time.Time
+	playbackPause, audioStop      time.Time
 	stopRequest                   bool
 }
 
@@ -103,6 +104,14 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 			if handler == "AliceCapability" && ts.After(s.clear) {
 				s.clear = ts
 			}
+		case "playback_pause":
+			if handler == "PlaybackControlCapability" && ts.After(s.playbackPause) {
+				s.playbackPause = ts
+			}
+		case "audio_stop":
+			if handler == "AudioPlayerCapability" && ts.After(s.audioStop) {
+				s.audioStop = ts
+			}
 		default:
 			if ts.After(s.request) {
 				s.request = ts
@@ -119,9 +128,14 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 	// final transcript never reaches the plugin. Text requests are eligible
 	// only after the handoff has completed. Never use the triggering pause,
 	// a lone pause, or an earlier replacement's log records as a stop signal.
-	if s.stopRequest && !s.pause.Before(s.request) && !s.clear.Before(s.request) &&
-		s.pause.Sub(s.clear).Abs() <= 250*time.Millisecond && s.pause.Sub(s.request) <= 10*time.Second &&
-		now.Sub(s.clear) >= 0 && now.Sub(s.clear) < 4*time.Second {
+	// Native music rendered by mediad can use playback_pause + audio_stop
+	// instead. Never pair a directive from one handler path with the other.
+	paired := func(pause, stop time.Time) bool {
+		return !pause.Before(s.request) && !stop.Before(s.request) &&
+			pause.Sub(stop).Abs() <= 250*time.Millisecond && pause.Sub(s.request) <= 10*time.Second &&
+			now.Sub(stop) >= 0 && now.Sub(stop) < 4*time.Second
+	}
+	if s.stopRequest && (paired(s.pause, s.clear) || paired(s.playbackPause, s.audioStop)) {
 		return "stop"
 	}
 	age := now.Sub(s.hit)

@@ -53,6 +53,9 @@ func TestNativeVoiceStopDuringReplacement(t *testing.T) {
 	const voice = "listen.VOICE_INPUT via AliceCapability"
 	const pause = "player_pause.activation via LegacyPlayerDirectiveHandler"
 	const clear = "clear_queue.activation via AliceCapability"
+	const text = "alice_request.TEXT_INPUT via AliceCapability"
+	const nativePause = "playback_pause via PlaybackControlCapability"
+	const nativeStop = "audio_stop via AudioPlayerCapability"
 	type event struct {
 		ms    int
 		route string
@@ -62,6 +65,13 @@ func TestNativeVoiceStopDuringReplacement(t *testing.T) {
 		rows []event
 		want string
 	}{
+		{"native music stop", []event{{120, text}, {501, nativePause}, {502, nativeStop}}, "stop"},
+		{"native music without command", []event{{501, nativePause}, {502, nativeStop}}, ""},
+		{"native pause only", []event{{120, text}, {501, nativePause}}, ""},
+		{"native audio stop only", []event{{120, text}, {501, nativeStop}}, ""},
+		{"mixed protocols", []event{{120, text}, {501, pause}, {502, nativeStop}}, ""},
+		{"native stop wrong handler", []event{{120, text}, {501, nativePause}, {502, "audio_stop via Other"}}, ""},
+		{"native stop after new selection", []event{{120, text}, {450, nativePause}, {475, "audio_play via AudioPlayerCapability"}, {502, nativeStop}}, ""},
 		{"same stop pair", []event{{120, voice}, {501, pause}, {502, clear}}, "stop"},
 		{"old replacement", []event{{-700, voice}, {-230, pause}, {-229, clear}}, ""},
 		{"text stop after handoff", []event{{120, "alice_request.TEXT_INPUT via AliceCapability"}, {501, pause}, {502, clear}}, "stop"},
