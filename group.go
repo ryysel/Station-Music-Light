@@ -217,6 +217,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 	if !ok() {
 		return nil
 	}
+	resumeAt := g.bookmark.resumeIntent(t, p.art, observed)
 	return p.takeOver(ctx, t, before, func(session context.Context) error {
 		if d == nil {
 			var openErr error
@@ -241,7 +242,7 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		mark := g.bookmark
 		g.bookmark = groupBookmark{}
 		nativeOffset := pos
-		if offset, reason, ok := mark.position(t, p.art.resumeAt.Load(), time.Now()); ok {
+		if offset, reason, ok := mark.position(t, resumeAt, time.Now()); ok {
 			pos, source = offset, reason
 		}
 		if pos < 0 || pos+time.Second >= duration {

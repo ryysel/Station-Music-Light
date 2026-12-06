@@ -231,10 +231,14 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		}
 		return group.lead(ctx, p, t, d, f, observed, duration, beforePause)
 	}
+	var resumeAt int64
+	if group != nil {
+		resumeAt = group.bookmark.resumeIntent(t, p.art, observed)
+	}
 	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
-			if pos, why, ok := group.bookmark.position(t, p.art.resumeAt.Load(), time.Now()); ok {
+			if pos, why, ok := group.bookmark.position(t, resumeAt, time.Now()); ok {
 				offset, source = pos, why
 			}
 			group.bookmark = groupBookmark{}
