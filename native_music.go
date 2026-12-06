@@ -159,25 +159,25 @@ func (s *nativeSong) event() (mediaEvent, error) {
 		}
 	}
 }
-func pauseOwned(id string) error {
+func pauseOwned(id string) (mediaEvent, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	s, e := mediaConnect(ctx, id)
 	if e != nil {
-		return e
+		return mediaEvent{}, e
 	}
 	defer s.Conn.Close()
 	s.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	if e = s.send(paletteBytes(nil, 4, nil)); e != nil {
-		return e
+		return mediaEvent{}, e
 	}
 	for {
 		v, e := s.event()
 		if e != nil {
-			return e
+			return mediaEvent{}, e
 		}
 		if v.state == 4 || v.state == 5 || v.state == 6 {
-			return nil
+			return v, nil
 		}
 	}
 }
@@ -190,7 +190,7 @@ func guardNative(id string) {
 	}
 	var done [1]byte
 	if _, e := io.ReadFull(os.Stdin, done[:]); e != nil || done[0] != 1 {
-		_ = pauseOwned(id)
+		_, _ = pauseOwned(id)
 	}
 }
 func (s *nativeSong) close() {
@@ -199,7 +199,13 @@ func (s *nativeSong) close() {
 	}
 	s.Conn.Close()
 	if s.guard != nil {
-		if s.final || pauseOwned(s.id) == nil {
+		if !s.final {
+			if v, e := pauseOwned(s.id); e == nil {
+				s.last = max(s.last, v.pos)
+				s.final = true
+			}
+		}
+		if s.final {
 			_, _ = s.guardInput.Write([]byte{1})
 			if path := nativeOwnerFile(); path != "" {
 				if b, e := os.ReadFile(path); e == nil && strings.TrimSpace(string(b)) == s.id {
@@ -328,9 +334,11 @@ func (s *nativeSong) play(ctx context.Context, when time.Time, offset, duration 
 			}
 			s.last = max(s.last, v.pos)
 		case 4, 5:
+			s.last = max(s.last, v.pos)
 			s.final = true
 			return errMusicSuperseded
 		case 6:
+			s.last = max(s.last, v.pos)
 			s.final = true
 			if s.start.IsZero() || time.Since(s.start)+2*time.Second < duration-offset {
 				return errors.New("premature native end")
@@ -371,8 +379,37 @@ func rememberNative(id string) error {
 	return e
 }
 
-// The TLS stream remains the group's owner. Feed the exact same PCM through
-// the length/hash check, and stop the native renderer immediately on disconnect.
+// The common deadline is the output time, not the time to enqueue a track.
+// On Station 2 the stock mixer keeps one hardware buffer ahead of output.
+func musicBufferTime(params string) time.Duration {
+	var rate, frames int64
+	for _, line := range strings.Split(params, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		parts := strings.Fields(v)
+		if len(parts) == 0 {
+			continue
+		}
+		switch k {
+		case "rate":
+			rate, _ = strconv.ParseInt(parts[0], 10, 32)
+		case "buffer_size":
+			frames, _ = strconv.ParseInt(parts[0], 10, 32)
+		}
+	}
+	if rate < 22050 || rate > 192000 || frames <= 0 {
+		return 0
+	}
+	d := time.Duration(frames) * time.Second / time.Duration(rate)
+	if d > 300*time.Millisecond {
+		return 0
+	}
+	return d
+}
+
+// The TLS stream remains the group's owner. Verify the PCM byte count, and stop the native renderer immediately on disconnect.
 func (s *nativeSong) groupPlay(parent context.Context, start time.Time, prefix []byte, stream io.Reader, interruptRead func(), pos, duration time.Duration) (int64, error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -391,7 +428,9 @@ func (s *nativeSong) groupPlay(parent context.Context, start time.Time, prefix [
 		}
 		readDone <- result{n, e}
 	}()
-	e := s.play(ctx, start, pos, duration)
+	params, _ := os.ReadFile("/proc/asound/card0/pcm0p/sub0/hw_params")
+	lead := musicBufferTime(string(params))
+	e := s.play(ctx, start.Add(-lead), pos, duration)
 	if e != nil {
 		interruptRead()
 	}
@@ -411,7 +450,9 @@ func recoverNative() {
 	id := strings.TrimSpace(string(b))
 	if e == nil && len(id) == 32 {
 		if _, e = hex.DecodeString(id); e == nil {
-			_ = pauseOwned(id)
+			if _, e = pauseOwned(id); e == nil {
+				_ = os.Remove(p)
+			}
 		}
 	}
 }

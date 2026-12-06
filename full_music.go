@@ -35,6 +35,9 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		listenerDone := make(chan struct{})
 		go func() { defer close(listenerDone); group.listen(ctx, p) }()
 		defer func() { <-listenerDone }()
+	} else {
+		group = &musicGroup{}
+		defer group.forgetRecording()
 	}
 	selected := p.state()
 	last, lastGroup := selected.id, selected.group
@@ -121,7 +124,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if !ok || p.state().id != t.id {
 		return nil
 	}
-	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || (t.group == "" && group.bookmark.session == "")) {
+	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || (t.group == "" && group.bookmark.session == "" && !group.bookmark.solo)) {
 		group.bookmark = groupBookmark{}
 		group.forgetRecording()
 	}
@@ -230,7 +233,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	requested := time.Now()
 	beforePause := func() bool { requested = time.Now(); return valid() && p.state().group == t.group }
 	if t.group != "" {
-		if group == nil {
+		if group == nil || len(group.Members) == 0 {
 			return nil
 		}
 		group.cachedRecording = rec
@@ -267,7 +270,10 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 			err = media.play(limited, time.Now(), offset, duration)
 			media.close()
 			played = media.last - offset
-			if !media.start.IsZero() {
+			if err == nil {
+				played = duration - offset
+			}
+			if !media.final && !media.start.IsZero() {
 				played = max(played, min(time.Since(media.start), played+1500*time.Millisecond))
 			}
 			n = int64(played/time.Millisecond) * bytesPerSecond / 1000
@@ -283,6 +289,18 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 			promotion := time.Unix(0, p.art.promoteAt.Load())
 			if (next.id == t.id && next.group != "") || (promotion.After(requested) && now.Sub(promotion) < 5*time.Second) {
 				group.bookmark = groupBookmark{id: t.id, at: now, offset: offset + played, promotion: true}
+			} else if next.quiet() && ctx.Err() == nil && offset+played+time.Second < duration {
+				stopped := time.Unix(0, p.art.stopAt.Load())
+				if stopped.Before(requested) && errors.Is(err, errMusicSuperseded) {
+					events := replacementLog{since: requested}
+					if events.poll(groupLog, now) == "stop" {
+						stopped = now
+					}
+				}
+				if !stopped.Before(requested) {
+					group.bookmark = groupBookmark{id: t.id, at: stopped, offset: offset + played, native: offset, solo: true}
+					log.Printf("Full Music: solo stop at %d ms", group.bookmark.offset.Milliseconds())
+				}
 			}
 		}
 		if err == nil {
@@ -313,7 +331,6 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	group.cachedRecording = rec
 	log.Printf("Full Music: using confirmed native route for %d stations", len(group.Members))
 	return group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true)
-
 }
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {

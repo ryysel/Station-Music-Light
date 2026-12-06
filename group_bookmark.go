@@ -8,6 +8,7 @@ type groupBookmark struct {
 	id             string
 	at             time.Time
 	offset, native time.Duration
+	solo           bool // stopped local replacement
 	promotion      bool
 	transferred    bool   // authoritative playhead obtained from the old leader
 	session        string // native group in which this position was frozen
@@ -19,7 +20,7 @@ func pcmDuration(n int64) time.Duration {
 
 func (b groupBookmark) position(t musicTrack, resumeAt int64, now time.Time) (time.Duration, string, bool) {
 	age := now.Sub(b.at)
-	if b.id == "" || t.id != b.id || (t.group == "" && (b.promotion || b.session == "")) || age < 0 {
+	if b.id == "" || t.id != b.id || (t.group == "" && (b.promotion || (b.session == "" && !b.solo))) || age < 0 {
 		return 0, "", false
 	}
 	if b.promotion {

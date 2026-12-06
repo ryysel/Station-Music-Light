@@ -50,7 +50,7 @@ func classifiedContinue(path string, stopped, selected time.Time) int64 {
 
 func (b groupBookmark) resumeIntent(t musicTrack, art *nativeArtwork, selected time.Time) int64 {
 	speech := art.resumeAt.Load()
-	if b.id != t.id || b.promotion || t.offsetMS != 0 || !b.transferred || speech > b.at.UnixNano() {
+	if b.id != t.id || b.promotion || t.offsetMS != 0 || (!b.transferred && !b.solo) || speech > b.at.UnixNano() {
 		return speech
 	}
 	return classifiedContinue(groupLog, b.at, selected)

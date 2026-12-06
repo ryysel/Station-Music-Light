@@ -381,3 +381,15 @@ func TestPreviousLeaderSharesOnlyStoppedSessionAndRecording(t *testing.T) {
 		t.Fatal("accepted another session")
 	}
 }
+
+func TestLocalBookmarkRequiresResumeForZeroOffset(t *testing.T) {
+	now := time.Now()
+	b := groupBookmark{id: "42", solo: true, at: now.Add(-time.Second), offset: 18 * time.Second, native: 2 * time.Second}
+	track := musicTrack{id: "42"}
+	if _, _, ok := b.position(track, 0, now); ok {
+		t.Fatal("fresh title received local bookmark")
+	}
+	if pos, _, ok := b.position(track, now.UnixNano(), now); !ok || pos != b.offset {
+		t.Fatal(pos, ok)
+	}
+}
