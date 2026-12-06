@@ -27,6 +27,10 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
 	group := loadGroup()
 	if group != nil {
+		group.store = &store
+		group.client = client
+	}
+	if group != nil {
 		defer group.forgetRecording()
 		listenerDone := make(chan struct{})
 		go func() { defer close(listenerDone); group.listen(ctx, p) }()
@@ -229,13 +233,14 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if group == nil {
 			return nil
 		}
+		group.cachedRecording = rec
 		return group.lead(ctx, p, t, d, f, observed, duration, beforePause)
 	}
 	var resumeAt int64
 	if group != nil {
 		resumeAt = group.bookmark.resumeIntent(t, p.art, observed)
 	}
-	return p.takeOver(ctx, t, beforePause, func(session context.Context) error {
+	soloResult := p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
 			if pos, why, ok := group.bookmark.position(t, resumeAt, time.Now()); ok {
@@ -251,12 +256,33 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
 		defer stopDecode()
-		n, err := d.play(limited, offset, duration)
-		if group != nil && limited.Err() != nil && n > 0 && !d.outputStart.IsZero() {
+		var n int64
+		var err error
+		played := time.Duration(0)
+		if p.art.nativeMusic.Load() {
+			media, e := prepareNative(limited, t, f, offset, duration)
+			if e != nil {
+				return e
+			}
+			err = media.play(limited, time.Now(), offset, duration)
+			media.close()
+			played = media.last - offset
+			if !media.start.IsZero() {
+				played = max(played, min(time.Since(media.start), played+1500*time.Millisecond))
+			}
+			n = int64(played/time.Millisecond) * bytesPerSecond / 1000
+		} else {
+			n, err = d.play(limited, offset, duration)
+			if !d.outputStart.IsZero() {
+				played = min(time.Since(d.outputStart), pcmDuration(n))
+			}
+		}
+		if group != nil && played > 0 && (limited.Err() != nil || errors.Is(err, errMusicSuperseded)) {
 			next := p.state()
 			now := time.Now()
-			if next.id == t.id && next.group != "" {
-				group.bookmark = groupBookmark{id: t.id, at: now, offset: offset + min(now.Sub(d.outputStart), pcmDuration(n)), promotion: true}
+			promotion := time.Unix(0, p.art.promoteAt.Load())
+			if (next.id == t.id && next.group != "") || (promotion.After(requested) && now.Sub(promotion) < 5*time.Second) {
+				group.bookmark = groupBookmark{id: t.id, at: now, offset: offset + played, promotion: true}
 			}
 		}
 		if err == nil {
@@ -264,6 +290,30 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		}
 		return err
 	})
+	if group == nil || !group.bookmark.promotion || !p.state().quiet() || ctx.Err() != nil {
+		return soloResult
+	}
+	routeAt := time.Unix(0, p.art.promoteAt.Load())
+	if routeAt.Before(requested) {
+		return soloResult
+	}
+	route := group.confirmedRoute(groupLog, routeAt, time.Now())
+	if route == "" {
+		return soloResult
+	}
+	t.group = route
+	rev := p.interrupts.Load()
+	stillSelected := func() bool {
+		idx := store.current.Load()
+		return ctx.Err() == nil && idx != nil && (*idx)[t.id] == rec && p.interrupts.Load() == rev && p.state().quiet() && p.art.stopAt.Load() < routeAt.UnixNano()
+	}
+	if !stillSelected() {
+		return soloResult
+	}
+	group.cachedRecording = rec
+	log.Printf("Full Music: using confirmed native route for %d stations", len(group.Members))
+	return group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true)
+
 }
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {
@@ -297,6 +347,9 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 			return ctx.Err()
 		}
 	}
+	return p.playPaused(ctx, t, generation, play)
+}
+func (p fullPlayer) playPaused(ctx context.Context, t musicTrack, generation uint64, play func(context.Context) error) error {
 	quiet := func() bool { return ctx.Err() == nil && p.interrupts.Load() == generation && p.state().quiet() }
 	if !quiet() {
 		return nil
@@ -337,7 +390,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 			p.art.replacement.Store(nil)
 			stopWatch()
 			<-watchDone
-			if !quiet() || time.Since(lastShortNext) < shortNextSettle {
+			if !quiet() || errors.Is(err, errMusicSuperseded) || time.Since(lastShortNext) < shortNextSettle {
 				return nil
 			}
 			if err != nil {

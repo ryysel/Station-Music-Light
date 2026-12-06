@@ -15,7 +15,7 @@ import (
 // a player request or publishing a command to Luna. Only match the SDK's own
 // spotter event, never arbitrary transcripts or song metadata.
 var shortNextLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[command_spotter_capability\.cpp:\d+\] Command phrase spotted: дальше$`)
-var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause(?:\.activation)?|clear_queue(?:\.activation)?|playback_pause|audio_stop) via ([A-Za-z0-9_]+)(?:[, ]|$)`)
+var nativeRouteLine = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[sdk\] \[info\] \[directive_sequencer\.cpp:\d+\] routeDirective \([^)]*\)(alice_request\.TEXT_INPUT|listen\.VOICE_INPUT|audio_play(?:\.[^ ]+)?|player_pause(?:\.activation)?|clear_queue(?:\.activation)?|playback_pause|audio_stop|start_multiroom) via ([A-Za-z0-9_]+)(?:[, ]|$)`)
 
 type logCursor struct {
 	info   os.FileInfo
@@ -69,6 +69,7 @@ type replacementLog struct {
 	since, hit, suppressNextUntil time.Time
 	request, pause, clear         time.Time
 	playbackPause, audioStop      time.Time
+	routeChange                   time.Time
 	stopRequest                   bool
 }
 
@@ -103,6 +104,10 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 		case "clear_queue", "clear_queue.activation":
 			if handler == "AliceCapability" && ts.After(s.clear) {
 				s.clear = ts
+			}
+		case "start_multiroom":
+			if handler == "MultiroomCapability" && ts.After(s.routeChange) {
+				s.routeChange = ts
 			}
 		case "playback_pause":
 			if handler == "PlaybackControlCapability" && ts.After(s.playbackPause) {
@@ -151,6 +156,11 @@ func (p fullPlayer) watchTransport(watch, service context.Context, since time.Ti
 	var lastSubmission time.Time
 	for waitFor(watch, 200*time.Millisecond) {
 		action := events.poll(path, time.Now())
+		if p.art.nativeMusic.Load() && !events.routeChange.IsZero() && time.Since(events.routeChange) < 2*time.Second && quiet() {
+			p.art.promoteAt.Store(events.routeChange.UnixNano())
+			p.interrupts.Add(1)
+			return lastSubmission
+		}
 		if action == "" || !quiet() {
 			continue
 		}

@@ -129,7 +129,8 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	if err := sendGroup(c, groupMessage{Op: "join", Track: t.followerID, Session: t.group}); err != nil {
 		return err
 	}
-	if _, err := recvGroup(c, "prepare"); err != nil {
+	prep, err := recvGroup(c, "prepare")
+	if err != nil {
 		return err
 	}
 	prefix := make([]byte, groupPrefix)
@@ -148,6 +149,38 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	}
 	if !same() || p.interrupts.Load() != gen {
 		return errors.New("follower selection changed")
+	}
+	var native *nativeSong
+	pos, duration := time.Duration(prep.OffsetMS)*time.Millisecond, time.Duration(prep.DurationMS)*time.Millisecond
+	if p.art.nativeMusic.Load() && prep.Revision != "" && g.store != nil {
+		if prep.DurationMS <= 0 || prep.DurationMS > 20*60*1000 || prep.OffsetMS < 0 || prep.OffsetMS >= prep.DurationMS {
+			return errors.New("invalid native group position")
+		}
+		index := g.store.current.Load()
+		if index == nil {
+			return errors.New("native follower catalog unavailable")
+		}
+		rec, ok := (*index)[t.followerID]
+		if !ok || recordingRevision(rec) != prep.Revision {
+			return errors.New("native follower recording changed")
+		}
+		f := g.cached
+		if f == nil || g.cachedRecording != rec {
+			var e error
+			f, e = downloadRecording(ctx, g.client, rec)
+			if e != nil {
+				return e
+			}
+			defer f.Close()
+		}
+		native, err = prepareNative(ctx, musicTrack{id: t.followerID, cover: t.cover}, f, pos, duration)
+		if err != nil {
+			return err
+		}
+		defer native.close()
+		if !same() || p.interrupts.Load() != gen {
+			return errors.New("follower changed during native preparation")
+		}
 	}
 	if err := sendGroup(c, groupMessage{Op: "ready"}); err != nil {
 		return err
@@ -194,7 +227,6 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	if rtt > 100*time.Millisecond {
 		return errors.New("group clock round trip too slow")
 	}
-	var err error
 	if err = sendGroup(c, groupMessage{Op: "armed"}); err != nil {
 		return err
 	}
@@ -231,7 +263,12 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	}()
 	log.Printf("Full Music: group follower track %s, scheduled, clock RTT %d ms", t.followerID, rtt.Milliseconds())
 	g.previousFollower = t
-	n, err := playGroupPCM(play, start, prefix, groupReader{c}, g.output)
+	var n int64
+	if native != nil {
+		n, err = native.groupPlay(play, start, prefix, groupReader{c}, func() { c.SetReadDeadline(time.Now()) }, pos, duration)
+	} else {
+		n, err = playGroupPCM(play, start, prefix, groupReader{c}, g.output)
+	}
 	cancel()
 	<-done
 	c.SetWriteDeadline(time.Now().Add(time.Second))

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ const groupPauseWait = 20 * time.Second
 const groupPrefix = 96000 // half a second of stereo S16LE at 48 kHz
 
 type musicGroup struct {
+	store            *indexStore
+	client           *http.Client
 	use              sync.Mutex
 	output           string   // resolved from firmware ABI by default
 	Self             string   `json:"self"`
@@ -88,6 +91,7 @@ type groupMessage struct {
 	ClockSynced        bool
 	Time, Bytes        int64
 	OffsetMS, NativeMS int64
+	DurationMS         int64
 	Revision           string
 }
 
@@ -177,6 +181,9 @@ func (g *musicGroup) gather(ctx context.Context, p fullPlayer, t musicTrack) (pe
 }
 
 func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool) error {
+	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false)
+}
+func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool, alreadyPaused bool) error {
 	var peers []*tls.Conn
 	var err error
 	if g.bookmark.id == t.id {
@@ -185,16 +192,19 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		end := time.Now().Add(4 * time.Second)
 		for {
 			peers = g.offer(ctx, t)
-			if peers != nil || !g.bookmark.transferred || time.Now().After(end) || !waitFor(ctx, 180*time.Millisecond) {
+			if peers != nil || (!g.bookmark.transferred && !alreadyPaused) || time.Now().After(end) || !waitFor(ctx, 180*time.Millisecond) {
 				break
 			}
-			if current := p.state(); current.id != t.id || current.group != t.group {
+			if current := p.state(); (!alreadyPaused && (current.id != t.id || current.group != t.group)) || (alreadyPaused && !valid()) {
 				return nil
 			}
 		}
 	}
 	if peers != nil {
 		log.Printf("Full Music: reserved %d group outputs before stock handoff", len(peers))
+	}
+	if peers == nil && alreadyPaused {
+		return errors.New("selected group outputs unavailable")
 	}
 	if peers == nil {
 		peers, err = g.gather(ctx, p, t)
@@ -211,14 +221,14 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 	requested := time.Now()
 	ok := func() bool {
 		current := p.state()
-		return valid() && current.id == t.id && current.group == t.group && p.interrupts.Load() == gen
+		return valid() && (alreadyPaused && current.quiet() || current.id == t.id && current.group == t.group) && p.interrupts.Load() == gen
 	}
 	before := func() bool { requested = time.Now(); return ok() }
 	if !ok() {
 		return nil
 	}
 	resumeAt := g.bookmark.resumeIntent(t, p.art, observed)
-	return p.takeOver(ctx, t, before, func(session context.Context) error {
+	playGroup := func(session context.Context) error {
 		if d == nil {
 			var openErr error
 			d, openErr = openRecording(session, file)
@@ -257,12 +267,20 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		}
 		for _, c := range peers {
 			c.SetDeadline(time.Now().Add(groupPauseWait + 8*time.Second))
-			if err := sendGroup(c, groupMessage{Op: "prepare"}); err != nil {
+			if err := sendGroup(c, groupMessage{Op: "prepare", Revision: recordingRevision(g.cachedRecording), OffsetMS: pos.Milliseconds(), DurationMS: duration.Milliseconds()}); err != nil {
 				return err
 			}
 			if _, err := c.Write(prefix); err != nil {
 				return err
 			}
+		}
+		var native *nativeSong
+		if p.art.nativeMusic.Load() {
+			native, err = prepareNative(session, t, file, pos, duration)
+			if err != nil {
+				return err
+			}
+			defer native.close()
 		}
 		synced := kernelClockSynced()
 		// Each follower measures its offset to the leader immediately before start.
@@ -344,7 +362,12 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 			writer.Close()
 			transfer <- e
 		}()
-		n, err := playGroupPCM(play, start, prefix, ahead, g.output)
+		var n int64
+		if native != nil {
+			n, err = native.groupPlay(play, start, prefix, ahead, func() { ahead.Close() }, pos, duration)
+		} else {
+			n, err = playGroupPCM(play, start, prefix, ahead, g.output)
+		}
 		ahead.Close()
 		if err != nil {
 			stop()
@@ -384,7 +407,11 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 		}
 		log.Printf("Full Music: group track %s finished (%d bytes/member)", t.id, n)
 		return nil
-	})
+	}
+	if alreadyPaused {
+		return p.playPaused(ctx, t, gen, playGroup)
+	}
+	return p.takeOver(ctx, t, before, playGroup)
 }
 
 type groupWriter struct{ c *tls.Conn }

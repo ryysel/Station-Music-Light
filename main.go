@@ -161,6 +161,7 @@ func run(ctx context.Context, l luna) {
 		return
 	}
 	if lights.fb != nil {
+		art.nativeMusic.Store(true)
 		defer lights.fb.Close()
 	}
 	var palette *stationPalette
@@ -204,7 +205,7 @@ func run(ctx context.Context, l luna) {
 				// During native music let Quasar render the cover hue itself.
 				// It can immediately overlay listening, calls or notifications.
 				var nativeColor *[3]float64
-				if replacement == nil && rgb != nil && mix.pcm != "" && idleUntil.Load() > time.Now().UnixNano() && mix.stockPlayerAlone() {
+				if (replacement == nil || art.nativeMusic.Load()) && rgb != nil && mix.pcm != "" && idleUntil.Load() > time.Now().UnixNano() && mix.stockPlayerAlone() {
 					nativeColor = rgb
 				}
 				_ = palette.update(ctx, nativeColor)
@@ -257,6 +258,10 @@ func run(ctx context.Context, l luna) {
 	}
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--guard-native-music" {
+		guardNative(os.Args[2])
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	l := luna{strings.TrimRight(os.Getenv("LUNA_API_URL"), "/"), os.Getenv("LUNA_API_TOKEN"), &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -264,5 +269,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Start this plugin through Luna")
 		os.Exit(1)
 	}
+	recoverNative()
 	run(ctx, l)
 }
