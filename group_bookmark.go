@@ -9,6 +9,7 @@ type groupBookmark struct {
 	at             time.Time
 	offset, native time.Duration
 	promotion      bool
+	transferred    bool   // authoritative playhead obtained from the old leader
 	session        string // native group in which this position was frozen
 }
 
@@ -27,7 +28,10 @@ func (b groupBookmark) position(t musicTrack, resumeAt int64, now time.Time) (ti
 	resume := time.Unix(0, resumeAt)
 	explicit := resume.After(b.at) && !resume.After(now) && now.Sub(resume) < 45*time.Second
 	nearNative := t.offsetMS > 0 && (time.Duration(t.offsetMS)*time.Millisecond-b.native).Abs() < 1500*time.Millisecond
-	if explicit || nearNative {
+	// A former follower can resume its *own* dormant native queue. Its
+	// nonzero offset is not the old leader's pause position. A fresh request
+	// with zero offset still needs an explicit play intent to seek.
+	if explicit || nearNative || (b.transferred && t.offsetMS > 0 && t.offsetMS < 20*60*1000) {
 		return b.offset, "stopped replacement", true
 	}
 	return 0, "", false

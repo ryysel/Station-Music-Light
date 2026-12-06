@@ -180,7 +180,18 @@ func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pc
 	var peers []*tls.Conn
 	var err error
 	if g.bookmark.id == t.id {
-		peers = g.offer(ctx, t)
+		// After a stop the former members can still be releasing their
+		// connections. Retry the reservation while this selection is current.
+		end := time.Now().Add(4 * time.Second)
+		for {
+			peers = g.offer(ctx, t)
+			if peers != nil || !g.bookmark.transferred || time.Now().After(end) || !waitFor(ctx, 180*time.Millisecond) {
+				break
+			}
+			if current := p.state(); current.id != t.id || current.group != t.group {
+				return nil
+			}
+		}
 	}
 	if peers != nil {
 		log.Printf("Full Music: reserved %d group outputs before stock handoff", len(peers))

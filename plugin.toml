@@ -1,6 +1,6 @@
 id = "airplay.music-light"
 name = "Full Music — музыка и свет"
-version = "0.2.3-group.12"
+version = "0.2.3-group.13"
 description = "Оригинальные версии треков и подсветка в цвет обложки на поддерживаемых моделях."
 entry = "bin/music-light"
 permissions = ["exec", "led", "ipc.speech"]

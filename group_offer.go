@@ -189,5 +189,5 @@ func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec rec
 	if err != nil || m.Track != t.id || m.Session != prev.group || m.Time <= 0 || m.OffsetMS <= 0 || m.OffsetMS >= 20*60*1000 || m.NativeMS < 0 || m.NativeMS >= 20*60*1000 {
 		return groupBookmark{}, false
 	}
-	return groupBookmark{id: t.id, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
+	return groupBookmark{id: t.id, transferred: true, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
 }

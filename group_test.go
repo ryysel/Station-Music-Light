@@ -369,6 +369,10 @@ func TestPreviousLeaderSharesOnlyStoppedSessionAndRecording(t *testing.T) {
 			t.Fatal("fresh title resumed")
 		}
 	}
+	t2.offsetMS = 79927
+	if pos, _, ok := mark.position(t2, 0, time.Now()); !ok || pos != 52574*time.Millisecond {
+		t.Fatal("used the new leader's unrelated native offset", pos, ok)
+	}
 	if _, ok := mini.previousPosition(ctx, t2, recording{"revised", 200000}); ok {
 		t.Fatal("accepted revised recording")
 	}
