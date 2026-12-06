@@ -217,7 +217,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	go func() {
 		defer close(done)
 		var activity followerPlayback
-		stopEvents := replacementLog{since: start, group: true}
+		stopEvents := replacementLog{since: start}
 		for waitFor(play, 200*time.Millisecond) {
 			actionStop := p.interrupts.Load() != gen || stopEvents.poll(groupLog, time.Now()) == "stop"
 			activity.playing(groupLog, t.followerID, time.Now())

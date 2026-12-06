@@ -68,7 +68,7 @@ type replacementLog struct {
 	active, rotated               logCursor
 	since, hit, suppressNextUntil time.Time
 	request, pause, clear         time.Time
-	stopRequest, group            bool
+	stopRequest                   bool
 }
 
 func (s *replacementLog) poll(path string, now time.Time) string {
@@ -106,7 +106,7 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 		default:
 			if ts.After(s.request) {
 				s.request = ts
-				s.stopRequest = route == "listen.VOICE_INPUT" || (s.group && route == "alice_request.TEXT_INPUT" && handler == "AliceCapability")
+				s.stopRequest = route == "listen.VOICE_INPUT" || (route == "alice_request.TEXT_INPUT" && handler == "AliceCapability")
 			}
 		}
 	}
@@ -116,7 +116,7 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 	}
 	// The native queue was already paused by our handoff. A fresh voice request
 	// followed by the firmware's pause + clear pair is a new stop, even if the
-	// final transcript never reaches the plugin. Group text requests are eligible
+	// final transcript never reaches the plugin. Text requests are eligible
 	// only after the handoff has completed. Never use the triggering pause,
 	// a lone pause, or an earlier replacement's log records as a stop signal.
 	if s.stopRequest && !s.pause.Before(s.request) && !s.clear.Before(s.request) &&
@@ -134,9 +134,6 @@ func (s *replacementLog) poll(path string, now time.Time) string {
 func (p fullPlayer) watchTransport(watch, service context.Context, since time.Time, quiet func() bool) time.Time {
 	const path = "/data/quasar/daemons_logs/maind.log"
 	events := replacementLog{since: since}
-	if t := p.art.replacement.Load(); t != nil {
-		events.group = t.group != ""
-	}
 	var lastSubmission time.Time
 	for waitFor(watch, 200*time.Millisecond) {
 		action := events.poll(path, time.Now())

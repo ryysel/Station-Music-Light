@@ -64,7 +64,9 @@ func TestNativeVoiceStopDuringReplacement(t *testing.T) {
 	}{
 		{"same stop pair", []event{{120, voice}, {501, pause}, {502, clear}}, "stop"},
 		{"old replacement", []event{{-700, voice}, {-230, pause}, {-229, clear}}, ""},
-		{"plugin pause", []event{{120, "alice_request.TEXT_INPUT via AliceCapability"}, {501, pause}, {502, clear}}, ""},
+		{"text stop after handoff", []event{{120, "alice_request.TEXT_INPUT via AliceCapability"}, {501, pause}, {502, clear}}, "stop"},
+		{"plugin explicit pause without text request", []event{{501, pause}, {502, clear}}, ""},
+		{"text request before handoff", []event{{-120, "alice_request.TEXT_INPUT via AliceCapability"}, {501, pause}, {502, clear}}, ""},
 		{"pause only", []event{{120, voice}, {501, pause}}, ""},
 		{"queue clear only", []event{{120, voice}, {502, clear}}, ""},
 		{"different dialog", []event{{120, voice}, {350, pause}, {400, voice}, {502, clear}}, ""},
@@ -101,7 +103,7 @@ func TestGroupTextStopFromDeviceLog(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s := replacementLog{group: true, since: start}
+	s := replacementLog{since: start}
 	if got := s.poll(path, start.Add(12*time.Second)); got != "stop" {
 		t.Fatalf("stop ignored: %q", got)
 	}
