@@ -12,53 +12,94 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io.Reader, output string) (int64, error) {
-	var ts unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
-		return 0, err
-	}
-	deadline := ts.Nano() + time.Until(start).Nanoseconds()
-	args := []string{strconv.FormatInt(deadline, 10)}
+type groupPCM struct {
+	cmd    *exec.Cmd
+	input  io.WriteCloser
+	cancel context.CancelFunc
+}
+
+// Open ALSA before the clock exchange: both loading a cold executable and
+// negotiating the firmware PCM can take longer than the entire launch lead.
+func prepareGroupPCM(parent context.Context, output string) (*groupPCM, error) {
 	if output == "" {
 		output = mediaTool()
 		if output == "" {
-			return 0, errors.New("Luna clocked PCM unavailable")
+			return nil, errors.New("Luna clocked PCM unavailable")
 		}
-		args = append([]string{"pcm"}, args...)
 	}
-	cmd := exec.CommandContext(ctx, output, args...)
+	ctx, cancel := context.WithCancel(parent)
+	cmd := exec.CommandContext(ctx, output, "pcm", "prepare")
 	cmd.Stderr = log.Writer()
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()
 	if err != nil {
+		cancel()
+		return nil, err
+	}
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
+		input.Close()
+		cancel()
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		input.Close()
+		ready.Close()
+		cancel()
+		return nil, err
+	}
+	s := &groupPCM{cmd, input, cancel}
+	timer := time.AfterFunc(8*time.Second, cancel)
+	var reply [6]byte
+	_, err = io.ReadFull(ready, reply[:])
+	timely := timer.Stop()
+	ready.Close()
+	if err != nil || !timely || string(reply[:]) != "ready\n" || ctx.Err() != nil {
+		s.close()
+		return nil, errors.New("Luna did not prepare group PCM")
+	}
+	return s, nil
+}
+
+func (s *groupPCM) close() {
+	s.cancel()
+	s.input.Close()
+	if s.cmd.ProcessState == nil {
+		_ = s.cmd.Wait()
+	}
+}
+
+func (s *groupPCM) play(ctx context.Context, start time.Time, prefix []byte, stream io.Reader) (int64, error) {
+	undo := context.AfterFunc(ctx, s.cancel)
+	defer undo()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
 		return 0, err
 	}
-	defer input.Close()
-	if err = cmd.Start(); err != nil {
+	if _, err := fmt.Fprintln(s.input, ts.Nano()+time.Until(start).Nanoseconds()); err != nil {
 		return 0, err
 	}
 	reader := io.MultiReader(bytes.NewReader(prefix), stream)
 	h := sha256.New()
-	n, err := io.CopyN(io.MultiWriter(input, h), reader, bytesPerSecond)
+	n, err := io.CopyN(io.MultiWriter(s.input, h), reader, bytesPerSecond)
 	if err == nil {
 		log.Printf("Full Music: group first second source PCM: %x", h.Sum(nil))
 		var rest int64
-		rest, err = io.Copy(input, reader)
+		rest, err = io.Copy(s.input, reader)
 		n += rest
 	}
 	if err != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		s.cancel()
 	}
-	input.Close()
-	exit := cmd.Wait()
+	s.input.Close()
+	exit := s.cmd.Wait()
 	if err != nil {
 		return n, err
 	}
@@ -147,12 +188,20 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 				}
 			}
 		}
-		if ctx.Err() != nil || !same() || p.interrupts.Load() != gen {
-			return errors.New("follower changed during native preparation")
-		}
 		if native == nil {
 			log.Print("Full Music: native follower recording unavailable; using leader PCM")
 		}
+	}
+	var pcm *groupPCM
+	if native == nil {
+		pcm, err = prepareGroupPCM(ctx, g.output)
+		if err != nil {
+			return err
+		}
+		defer pcm.close()
+	}
+	if ctx.Err() != nil || !same() || p.interrupts.Load() != gen {
+		return errors.New("follower changed during output preparation")
 	}
 	if err := sendGroup(c, groupMessage{Op: "ready"}); err != nil {
 		return err
@@ -245,7 +294,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		defer p.art.renderingNative.Store(false)
 		n, err = native.groupPlay(play, start, prefix, groupReader{c}, func() { c.SetReadDeadline(time.Now()) }, pos, duration)
 	} else {
-		n, err = playGroupPCM(play, start, prefix, groupReader{c}, g.output)
+		n, err = pcm.play(play, start, prefix, groupReader{c})
 	}
 	cancel()
 	<-done

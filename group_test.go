@@ -42,11 +42,13 @@ func TestGroupPromotionPCM(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CAPTURE", dir)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	if e := os.WriteFile(filepath.Join(dir, "aplay"), []byte("#!/bin/sh\ncat >\"$CAPTURE/output.$$\"\ntouch \"$CAPTURE/peer-eof\"\n"), 0755); e != nil {
+	if e := os.WriteFile(filepath.Join(dir, "aplay"), []byte("#!/bin/sh\necho ready\nread -r deadline || exit 1\ncat >\"$CAPTURE/output.$$\"\ntouch \"$CAPTURE/peer-eof\"\n"), 0755); e != nil {
 		t.Fatal(e)
 	}
 	leaderOut := filepath.Join(dir, "leader")
 	const drain = `#!/bin/sh
+echo ready
+read -r deadline || exit 1
 cat >"$CAPTURE/output.$$"
 for i in 1 2 3 4 5 6 7 8 9 10; do
  test ! -f "$CAPTURE/peer-eof" || exit 0
@@ -250,11 +252,15 @@ func TestDelayedStockPauseDoesNotStartFollowerEarly(t *testing.T) {
 	defer cancel()
 	track := musicTrack{state: "active", group: "fixture", followerID: "42", leader: "127.0.0.1"}
 	p := fullPlayer{func() musicTrack { return track }, nil, new(nativeArtwork), new(atomic.Uint64)}
+	sink := filepath.Join(t.TempDir(), "wait-for-start")
+	if err := os.WriteFile(sink, []byte("#!/bin/sh\necho ready\nread -r deadline || exit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
 	const delay = 4500 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		g := musicGroup{}
+		g := musicGroup{output: sink}
 		done <- g.receive(ctx, p, track, client, 0, func() bool { return time.Since(start) >= delay }, musicTrack{})
 	}()
 	server.SetDeadline(time.Now().Add(8 * time.Second))

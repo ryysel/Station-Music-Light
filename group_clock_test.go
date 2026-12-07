@@ -15,6 +15,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestGroupPCMRequiresConfiguredOutput(t *testing.T) {
+	dir := t.TempDir()
+	sink := filepath.Join(dir, "output")
+	if err := os.WriteFile(sink, []byte("#!/bin/sh\nprintf failed\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if pcm, err := prepareGroupPCM(context.Background(), sink); err == nil {
+		pcm.close()
+		t.Fatal("an unconfigured PCM must not arm a group member")
+	}
+}
+
 // A follower must translate the remote wall timestamp into its own monotonic
 // deadline, even without NTP. One slow sample must not move the launch time.
 func TestFollowerLaunchWithOffsetClocks(t *testing.T) {
@@ -23,7 +35,7 @@ func TestFollowerLaunchWithOffsetClocks(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("GROUP_TEST_DEADLINE", filepath.Join(dir, "when"))
 			sink := filepath.Join(dir, "capture")
-			if err := os.WriteFile(sink, []byte("#!/bin/sh\necho \"$1\" > \"$GROUP_TEST_DEADLINE\"\ncat >/dev/null\n"), 0755); err != nil {
+			if err := os.WriteFile(sink, []byte("#!/bin/sh\necho ready\nread -r deadline || exit 1\necho \"$deadline\" > \"$GROUP_TEST_DEADLINE\"\ncat >/dev/null\n"), 0755); err != nil {
 				t.Fatal(err)
 			}
 			cfg := testGroupTLS(t)

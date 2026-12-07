@@ -314,6 +314,14 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 				log.Printf("Full Music: native group output unavailable, retaining PCM: %v", err)
 			}
 		}
+		var pcm *groupPCM
+		if native == nil {
+			pcm, err = prepareGroupPCM(session, g.output)
+			if err != nil {
+				return err
+			}
+			defer pcm.close()
+		}
 		synced := kernelClockSynced()
 		// Each follower measures its offset to the leader immediately before start.
 		for _, c := range peers {
@@ -400,7 +408,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			defer p.art.renderingNative.Store(false)
 			n, err = native.groupPlay(play, start, prefix, ahead, func() { ahead.Close() }, pos, duration)
 		} else {
-			n, err = playGroupPCM(play, start, prefix, ahead, g.output)
+			n, err = pcm.play(play, start, prefix, ahead)
 		}
 		ahead.Close()
 		if err != nil {

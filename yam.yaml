@@ -1,10 +1,10 @@
 name: airplay/music-light
-version: 0.2.3-group.21
+version: 0.2.3-group.22
 license: MIT
 homepage: https://github.com/ryysel/Station-Music-Light
 description: Оригинальные версии треков и подсветка в цвет обложки на поддерживаемых моделях.
 targets: ["bergamot", "cucumber", "mango", "orion", "pickle", "plum", "yandexmicro", "yandexmidi", "yandexmini", "yandexmini_2", "yandexplum", "yandexstation_2"]
-depends: ["yam/luna =0.2.40-media.1"]
+depends: ["yam/luna =0.2.40-media.2"]
 files:
   share/luna/plugins/airplay.music-light/plugin.toml: plugin.toml
   share/luna/plugins/airplay.music-light/bin/music-light: build/$YAM_TRIPLE/music-light
