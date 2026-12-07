@@ -209,9 +209,9 @@ func recordingDigest(f *os.File) string {
 }
 
 func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool) error {
-	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false)
+	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false, nil)
 }
-func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool, alreadyPaused bool) error {
+func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool, alreadyPaused bool, continuing *soloPlayback) error {
 	var peers []*tls.Conn
 	var err error
 	if g.bookmark.id == t.id {
@@ -289,6 +289,15 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		g.bookmark = groupBookmark{}
 		nativeOffset := pos
 		pos, source = mark.handoff(t, resumeAt, time.Now(), pos, source)
+		var joinAt time.Time
+		if origin := continuing.active(); origin != nil {
+			candidate := time.Now().Add(4 * time.Second)
+			if future := origin.position(candidate); future+time.Second < duration {
+				pos, joinAt = future, candidate
+			} else {
+				continuing.stop()
+			}
+		}
 		if pos < 0 || pos+time.Second >= duration {
 			return errors.New("group playhead outside recording")
 		}
@@ -310,7 +319,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			}
 		}
 		var native *nativeSong
-		if p.art.nativeMusic.Load() && nativeMP3(file) {
+		if joinAt.IsZero() && p.art.nativeMusic.Load() && nativeMP3(file) {
 			native, err = prepareNative(session, t, file, pos, duration)
 			if native != nil {
 				defer native.close()
@@ -321,7 +330,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			}
 		}
 		var pcm *groupPCM
-		if native == nil {
+		if joinAt.IsZero() && native == nil {
 			pcm, err = prepareGroupPCM(session, g.output)
 			if err != nil {
 				return err
@@ -350,6 +359,27 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			}
 		}
 		start := time.Now().Add(800 * time.Millisecond)
+		if !joinAt.IsZero() {
+			// Old followers accept launches no more than two seconds ahead.
+			if delay := time.Until(joinAt) - time.Second; delay > 0 && !waitFor(session, delay) {
+				return session.Err()
+			}
+			if time.Until(joinAt) >= 300*time.Millisecond && continuing.active() != nil {
+				start = joinAt
+			} else {
+				// A slow reservation or firmware preemption missed the live
+				// timeline. Use the already prepared common offset on every peer.
+				continuing.stop()
+				joinAt = time.Time{}
+				native, err = prepareNative(session, t, file, pos, duration)
+				if err != nil {
+					return err
+				}
+				defer native.close()
+				start = time.Now().Add(800 * time.Millisecond)
+			}
+		}
+
 		deadline := start.Add(duration - pos + 15*time.Second)
 		outputs := make([]io.Writer, 0, len(peers))
 		type result struct {
@@ -410,7 +440,13 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			transfer <- e
 		}()
 		var n int64
-		if native != nil {
+		if !joinAt.IsZero() {
+			p.art.renderingNative.Store(true)
+			defer p.art.renderingNative.Store(false)
+			p.art.promotionCover.Store(nil)
+			log.Printf("Full Music: native music track continuing at group offset %d ms", pos.Milliseconds())
+			n, err = consumeGroup(play, prefix, ahead, func() { ahead.Close() }, pos, duration, continuing.wait)
+		} else if native != nil {
 			p.art.renderingNative.Store(true)
 			defer p.art.renderingNative.Store(false)
 			p.art.promotionCover.Store(nil)

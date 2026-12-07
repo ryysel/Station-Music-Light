@@ -258,7 +258,13 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if group != nil {
 		resumeAt = group.bookmark.resumeIntent(t, p.art, observed)
 	}
-	defer p.art.promotionCover.Store(nil)
+	var continuing *soloPlayback
+	defer func() {
+		if continuing != nil {
+			continuing.stop()
+		}
+		p.art.promotionCover.Store(nil)
+	}()
 	soloResult := p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
@@ -276,25 +282,45 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		var n int64
 		var err error
 		played := time.Duration(0)
-		var media *nativeSong
+		var playing *soloPlayback
 		if p.art.nativeMusic.Load() && nativeMP3(f) {
-			var e error
-			media, e = prepareNative(limited, t, f, offset, duration)
-			if e != nil && limited.Err() == nil {
-				log.Printf("Full Music: native music unavailable, retaining PCM: %v", e)
+			// Prepare under the solo cancellation scope. Once started, only a
+			// positively identified promotion may extend playback beyond it.
+			nativeCtx, stopNative := context.WithTimeout(ctx, duration-offset+20*time.Second)
+			stopPrepare := context.AfterFunc(limited, stopNative)
+			media, e := prepareNative(nativeCtx, t, f, offset, duration)
+			stopPrepare()
+			if media != nil {
+				playing = playSolo(nativeCtx, stopNative, media)
+			} else {
+				stopNative()
+				if limited.Err() == nil {
+					log.Printf("Full Music: native music unavailable, retaining PCM: %v", e)
+				}
 			}
 		}
-		if media != nil {
+		if playing != nil {
 			p.art.renderingNative.Store(true)
 			defer p.art.renderingNative.Store(false)
-			err = media.startPlayback(limited, time.Now(), false)
-			media.close()
-			played = media.last - offset
-			if err == nil {
-				played = duration - offset
+			select {
+			case <-playing.done:
+			case <-limited.Done():
 			}
-			if !media.final && !media.start.IsZero() {
-				played = max(played, min(time.Since(media.start), played+1500*time.Millisecond))
+			if origin := playing.active(); origin != nil && ctx.Err() == nil && p.art.promotionCover.Load() != nil && p.art.promoteAt.Load() > requested.UnixNano() && p.art.stopAt.Load() < p.art.promoteAt.Load() {
+				continuing = playing
+				played = origin.position(time.Now()) - offset
+				err = limited.Err()
+			} else {
+				playing.stop()
+				media := playing.song
+				err = playing.err
+				played = media.last - offset
+				if err == nil {
+					played = duration - offset
+				}
+				if !media.final && !media.start.IsZero() {
+					played = max(played, min(time.Since(media.start), played+1500*time.Millisecond))
+				}
 			}
 			n = int64(played/time.Millisecond) * bytesPerSecond / 1000
 		} else {
@@ -350,8 +376,11 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	group.cachedRecording = rec
 	log.Printf("Full Music: using confirmed native route for %d stations", len(group.Members))
-	err = group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true)
+	err = group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true, continuing)
 	if errors.Is(err, errGroupUnavailable) && stillSelected() {
+		if continuing != nil {
+			continuing.stop()
+		}
 		return p.command(ctx, "продолжи", stillSelected)
 	}
 	return err

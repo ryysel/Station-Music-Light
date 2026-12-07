@@ -51,3 +51,19 @@ func TestNextFromReplacementGroupRestoresOnlyNewSoloSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestContinuingNativeUsesConfirmedPlayingTime(t *testing.T) {
+	now := time.Now()
+	playing := &soloPlayback{song: new(nativeSong), done: make(chan struct{})}
+	if playing.active() != nil {
+		t.Fatal("unconfirmed stream has a timeline")
+	}
+	playing.song.origin.Store(&nativeOrigin{at: now, offset: 11123 * time.Millisecond})
+	if pos := playing.active().position(now.Add(4*time.Second + 719*time.Microsecond)); pos != 15123*time.Millisecond {
+		t.Fatal(pos)
+	}
+	close(playing.done)
+	if playing.active() != nil {
+		t.Fatal("ended stream retained for group")
+	}
+}
