@@ -41,6 +41,7 @@ type stoppedRecording struct {
 
 type musicGroup struct {
 	stopped          atomic.Pointer[stoppedRecording]
+	resumePolicy     groupResumePolicy
 	previousStale    musicTrack
 	store            *indexStore
 	client           *http.Client
@@ -104,6 +105,7 @@ type groupMessage struct {
 	ClockSynced        bool
 	Time, Bytes        int64
 	OffsetMS, NativeMS int64
+	QueueTrack         string `json:",omitempty"` // actual native stream being paused for a saved group
 	DurationMS         int64
 	Revision           string
 }
@@ -209,21 +211,25 @@ func recordingDigest(f *os.File) string {
 }
 
 func (g *musicGroup) lead(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool) error {
-	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false, nil)
+	return g.leadPaused(ctx, p, t, d, file, observed, duration, valid, false, nil, nil)
 }
-func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool, alreadyPaused bool, continuing *soloPlayback) error {
+func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack, d *pcmDecoder, file *os.File, observed time.Time, duration time.Duration, valid func() bool, alreadyPaused bool, continuing *soloPlayback, returning *groupReturn) error {
+	selected := t
+	if returning != nil {
+		selected = returning.selected
+	}
 	var peers []*tls.Conn
 	var err error
-	if g.bookmark.id == t.id {
+	if returning != nil || g.bookmark.id == t.id {
 		// After a stop the former members can still be releasing their
 		// connections. Retry the reservation while this selection is current.
 		end := time.Now().Add(4 * time.Second)
 		for {
-			peers = g.offer(ctx, t)
-			if peers != nil || (!g.bookmark.transferred && !alreadyPaused) || time.Now().After(end) || !waitFor(ctx, 180*time.Millisecond) {
+			peers = g.offerFor(ctx, t, selected.id)
+			if peers != nil || (returning == nil && !g.bookmark.transferred && !alreadyPaused) || time.Now().After(end) || !waitFor(ctx, 180*time.Millisecond) {
 				break
 			}
-			if current := p.state(); (!alreadyPaused && (current.id != t.id || current.group != t.group)) || (alreadyPaused && !valid()) {
+			if current := p.state(); (!alreadyPaused && (current.id != selected.id || current.group != selected.group)) || (alreadyPaused && !valid()) {
 				return nil
 			}
 		}
@@ -231,7 +237,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	if peers != nil {
 		log.Printf("Full Music: reserved %d group outputs before stock handoff", len(peers))
 	}
-	if peers == nil && alreadyPaused {
+	if peers == nil && (alreadyPaused || returning != nil) {
 		return errGroupUnavailable
 	}
 	if peers == nil {
@@ -245,7 +251,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	var started time.Time
 	defer func() {
 		if !started.IsZero() && ctx.Err() == nil {
-			p.restoreNextRoute(ctx, groupLog, t.id, started)
+			p.restoreNextRoute(ctx, groupLog, selected.id, started)
 		}
 	}()
 	defer func() {
@@ -257,7 +263,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	requested := time.Now()
 	ok := func() bool {
 		current := p.state()
-		return valid() && (alreadyPaused && current.quiet() || current.id == t.id && current.group == t.group) && p.interrupts.Load() == gen
+		return valid() && (alreadyPaused && current.quiet() || current.id == selected.id && current.group == selected.group) && p.interrupts.Load() == gen
 	}
 	before := func() bool { requested = time.Now(); return ok() }
 	if !ok() {
@@ -265,6 +271,9 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	}
 	resumeAt := g.bookmark.resumeIntent(t, p.art, observed)
 	playGroup := func(session context.Context) error {
+		if returning != nil && !returning.current() {
+			return errMusicSuperseded
+		}
 		if d == nil {
 			var openErr error
 			d, openErr = openRecording(session, file)
@@ -289,6 +298,9 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		g.bookmark = groupBookmark{}
 		nativeOffset := pos
 		pos, source = mark.handoff(t, resumeAt, time.Now(), pos, source)
+		if returning != nil {
+			pos, source = returning.saved.mark.offset, "stopped replacement"
+		}
 		var joinAt time.Time
 		if origin := continuing.active(); origin != nil {
 			candidate := time.Now().Add(4 * time.Second)
@@ -389,6 +401,9 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		results := make(chan result, len(peers))
 		play, stop := context.WithDeadline(session, deadline)
 		defer stop()
+		if returning != nil && !returning.current() {
+			return errMusicSuperseded
+		}
 		for _, c := range peers {
 			c.SetDeadline(deadline)
 			if err := sendGroup(c, groupMessage{Op: "start", Time: start.UnixNano()}); err != nil {
@@ -412,6 +427,8 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 			}(c)
 		}
 		started = time.Now()
+		g.resumePolicy.source = musicTrack{}
+		g.stopped.Store(nil)
 		log.Printf("Full Music: group track %s: %d stations, offset %d ms (%s)", t.id, len(peers)+1, pos.Milliseconds(), source)
 		// Do not make network delivery wait for the leader's hardware clock.
 		ahead, writer, err := os.Pipe()
@@ -499,7 +516,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	if alreadyPaused {
 		return p.playPaused(ctx, t, gen, playGroup)
 	}
-	return p.takeOver(ctx, t, before, playGroup)
+	return p.takeOverSelection(ctx, selected, t, before, playGroup)
 }
 
 type groupWriter struct{ c *tls.Conn }

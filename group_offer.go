@@ -31,6 +31,9 @@ func abortGroup(c *tls.Conn) {
 // peers immediately instead of waiting for three stock players to become
 // audible and discover the new selection independently.
 func (g *musicGroup) offer(ctx context.Context, t musicTrack) []*tls.Conn {
+	return g.offerFor(ctx, t, t.id)
+}
+func (g *musicGroup) offerFor(ctx context.Context, t musicTrack, queueID string) []*tls.Conn {
 	ctx, cancel := context.WithTimeout(ctx, 850*time.Millisecond)
 	defer cancel()
 	results := make(chan *tls.Conn, len(g.Members)-1)
@@ -48,7 +51,7 @@ func (g *musicGroup) offer(ctx context.Context, t musicTrack) []*tls.Conn {
 			c := raw.(*tls.Conn)
 			limit, _ := ctx.Deadline()
 			c.SetDeadline(limit)
-			if err = sendGroup(c, groupMessage{Op: "offer", Session: t.group, Track: t.id, Cover: t.cover}); err == nil {
+			if err = sendGroup(c, groupMessage{Op: "offer", Session: t.group, Track: t.id, Cover: t.cover, QueueTrack: queueID}); err == nil {
 				var join groupMessage
 				join, err = recvGroup(c, "join")
 				if err == nil && join.Session == t.group && join.Track == t.id {
@@ -139,7 +142,11 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 			cur := p.state()
 			same := cur.group == m.Session && cur.followerID == m.Track && cur.leader == host
 			var stale musicTrack
-			if !same {
+			if !same && cur.group == m.Session && cur.leader == host && cur.followerID != "" && cur.followerID == m.QueueTrack {
+				// Firmware selected another song on this same authenticated group.
+				// Wait for that stream to pause before starting the saved recording.
+				stale = cur
+			} else if !same {
 				// Quasar often keeps PLAYING in the snapshot after group stop.
 				// Only admit that stale stream when its hardware is idle and
 				// the recent follower log no longer reports it playing.
@@ -182,7 +189,7 @@ func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec rec
 	defer cancel()
 	revision := recordingRevision(rec)
 	for {
-		if b, ok := g.fetchPosition(budget, t.id, revision); ok {
+		if b, ok := g.fetchPosition(budget, g.previousFollower, t.id, revision); ok {
 			return b, true
 		}
 		if !waitFor(budget, 140*time.Millisecond) {
@@ -190,8 +197,7 @@ func (g *musicGroup) previousPosition(ctx context.Context, t musicTrack, rec rec
 		}
 	}
 }
-func (g *musicGroup) fetchPosition(ctx context.Context, id, revision string) (groupBookmark, bool) {
-	prev := g.previousFollower
+func (g *musicGroup) fetchPosition(ctx context.Context, prev musicTrack, id, revision string) (groupBookmark, bool) {
 	if prev.followerID != id || !g.peer(prev.leader) || prev.group == "" {
 		return groupBookmark{}, false
 	}

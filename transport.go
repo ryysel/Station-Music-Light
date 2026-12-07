@@ -31,6 +31,8 @@ func playbackIntent(text string) string {
 	}, text)
 	phrase := strings.TrimPrefix(strings.Join(strings.Fields(text), " "), "алиса ")
 	switch phrase {
+	case "продолжи везде", "продолжай везде", "продолжи музыку везде", "продолжай музыку везде", "продолжи на всех колонках":
+		return "play-everywhere"
 	case "громче", "тише":
 		return "volume"
 	}

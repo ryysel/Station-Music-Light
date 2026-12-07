@@ -70,8 +70,11 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 		if err == nil && !e.Initial && e.Final {
 			intent := playbackIntent(e.Transcript)
 			local := e.Source == "command"
+			if e.Transcript != "" {
+				art.lastSpeech.Store(&resumeRequest{at: time.Now(), play: intent == "play" || intent == "play-everywhere", everywhere: intent == "play-everywhere", spotter: local})
+			}
 			switch intent {
-			case "play":
+			case "play", "play-everywhere":
 				art.resumeAt.Store(time.Now().UnixNano())
 			case "stop":
 				art.stopAt.Store(time.Now().UnixNano())

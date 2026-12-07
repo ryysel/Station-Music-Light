@@ -55,6 +55,16 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		}
 		t := p.state()
 		if group != nil && group.use.TryLock() {
+			handled, err := group.handleResume(ctx, p, t, groupLog, time.Now())
+			if handled {
+				group.use.Unlock()
+				last, lastGroup = t.id, t.group
+				if err != nil && ctx.Err() == nil {
+					last = ""
+					log.Printf("Full Music: group resume: %v", err)
+				}
+				continue
+			}
 			// A reservation can render a real new group while Quasar still
 			// exposes the preceding, already-paused follower snapshot.
 			if group.previousStale.followerID != "" && t == group.previousStale {
@@ -62,9 +72,6 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 				continue
 			}
 			group.previousStale = musicTrack{}
-			if old := group.stopped.Load(); old != nil && ((t.id != "" && t.id != old.mark.id) || (t.followerID != "" && t.followerID != old.mark.id)) {
-				group.stopped.Store(nil)
-			}
 			group.expireRecording(t, time.Now())
 			prev := group.previousFollower
 			if (t.id != "" && t.id != prev.followerID) || (t.followerID != "" && (t.followerID != prev.followerID || t.group != prev.group || t.leader != prev.leader)) {
@@ -118,6 +125,19 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	}
 }
 func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack, group *musicGroup) error {
+	return p.replaceSelection(ctx, c, store, t, group, nil)
+}
+func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store *indexStore, selected musicTrack, group *musicGroup, returning *groupReturn) error {
+	t := selected
+	if returning != nil {
+		t = returning.track
+	}
+	matches := func(current musicTrack) bool {
+		if returning != nil && selected.quiet() {
+			return current.quiet()
+		}
+		return current.id == selected.id && current.group == selected.group
+	}
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
 	observed := time.Now()
@@ -133,14 +153,14 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		}
 	}
 	rec, ok := (*index)[t.id]
-	if !ok || p.state().id != t.id {
+	if !ok || !matches(p.state()) || (returning != nil && recordingRevision(rec) != returning.saved.revision) {
 		return nil
 	}
 	if group != nil && group.bookmark.id == t.id && (group.cachedRecording != rec || (t.group == "" && group.bookmark.session == "" && !group.bookmark.solo)) {
 		group.bookmark = groupBookmark{}
 		group.forgetRecording()
 	}
-	if group != nil && group.previousFollower.followerID == t.id {
+	if returning == nil && group != nil && group.previousFollower.followerID == t.id {
 		if b, ok := group.previousPosition(ctx, t, rec); ok {
 			if group.cachedRecording != rec {
 				group.forgetRecording()
@@ -160,7 +180,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer close(watchDone)
 		for waitFor(watch, 250*time.Millisecond) {
 			current := p.state()
-			if p.interrupts.Load() != generation || (current.state != "unknown" && (current.id != t.id || current.group != t.group)) {
+			if p.interrupts.Load() != generation || (current.state != "unknown" && !matches(current)) {
 				cancel()
 				return
 			}
@@ -242,8 +262,19 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		latest := store.current.Load()
 		return latest != nil && (*latest)[t.id] == rec && p.interrupts.Load() == generation
 	}
-	if !valid() || p.state().id != t.id {
+	if !valid() || !matches(p.state()) {
 		return nil
+	}
+	if returning != nil {
+		if group.cached != nil && group.cachedRecording != rec {
+			group.forgetRecording()
+		}
+		group.cachedRecording = rec
+		allowed := func() bool { return valid() && matches(p.state()) && returning.current() }
+		if !allowed() {
+			return nil
+		}
+		return group.leadPaused(ctx, p, t, d, f, observed, duration, allowed, selected.quiet(), nil, returning)
 	}
 	requested := time.Now()
 	beforePause := func() bool { requested = time.Now(); return valid() && p.state().group == t.group }
@@ -376,7 +407,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	}
 	group.cachedRecording = rec
 	log.Printf("Full Music: using confirmed native route for %d stations", len(group.Members))
-	err = group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true, continuing)
+	err = group.leadPaused(ctx, p, t, nil, f, observed, duration, stillSelected, true, continuing, nil)
 	if errors.Is(err, errGroupUnavailable) && stillSelected() {
 		if continuing != nil {
 			continuing.stop()
@@ -387,8 +418,11 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 }
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {
+	return p.takeOverSelection(ctx, t, t, valid, play)
+}
+func (p fullPlayer) takeOverSelection(ctx context.Context, native, t musicTrack, valid func() bool, play func(context.Context) error) error {
 	generation := p.interrupts.Load()
-	selected := func() bool { return valid() && p.state().id == t.id }
+	selected := func() bool { return valid() && p.state().id == native.id }
 	if err := p.command(ctx, "пауза", selected); err != nil {
 		return err
 	}
@@ -402,7 +436,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 		switch {
 		case s.quiet():
 			stable++
-		case s.id == t.id || s.state == "unknown":
+		case s.id == native.id || s.state == "unknown":
 			stable = 0
 		default:
 			return nil

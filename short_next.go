@@ -154,8 +154,16 @@ func (p fullPlayer) watchTransport(watch, service context.Context, since time.Ti
 	const path = "/data/quasar/daemons_logs/maind.log"
 	events := replacementLog{since: since}
 	var lastSubmission time.Time
+	var input playerInputLog
 	for waitFor(watch, 200*time.Millisecond) {
 		action := events.poll(path, time.Now())
+		if track := p.art.replacement.Load(); track != nil && track.group == "" && p.art.rooms != nil && p.art.rooms.stopped.Load() != nil {
+			request := input.latest(path, p.art, time.Now())
+			if request.everywhere && request.play && request.at.After(since) {
+				p.interrupts.Add(1)
+				return lastSubmission
+			}
+		}
 		if current := p.art.replacement.Load(); current != nil && current.group == "" && p.art.renderingNative.Load() && p.art.rooms != nil && !events.routeChange.IsZero() && time.Since(events.routeChange) < 2*time.Second && quiet() && p.art.rooms.confirmedRoute(path, events.routeChange, time.Now()) != "" {
 			p.art.promotionCover.Store(current)
 			p.art.promoteAt.Store(events.routeChange.UnixNano())

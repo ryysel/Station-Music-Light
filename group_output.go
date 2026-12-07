@@ -272,9 +272,10 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		var activity followerPlayback
 		stopEvents := replacementLog{since: start}
 		for waitFor(play, 200*time.Millisecond) {
-			actionStop := p.interrupts.Load() != gen || stopEvents.poll(groupLog, time.Now()) == "stop"
+			interrupted := p.interrupts.Load() != gen
+			actionStop := (interrupted && p.art.stopAt.Load() >= start.UnixNano()) || stopEvents.poll(groupLog, time.Now()) == "stop"
 			activity.playing(groupLog, t.followerID, time.Now())
-			if actionStop || !same() || (activity.id != "" && activity.updated.After(start)) {
+			if interrupted || actionStop || !same() || (activity.id != "" && activity.updated.After(start)) {
 				userStop = actionStop
 				cancel()
 				c.SetReadDeadline(time.Now())
@@ -288,6 +289,8 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 	g.bookmark = groupBookmark{}
 	g.previousStale = stale
 	g.previousFollower = t
+	g.stopped.Store(nil)
+	g.resumePolicy.source = t
 	var n int64
 	if native != nil {
 		p.art.renderingNative.Store(true)
@@ -310,6 +313,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 						}
 						g.cachedRecording = rec
 						g.bookmark = mark
+						g.stopped.Store(&stoppedRecording{mark: mark, revision: prep.Revision})
 						log.Printf("Full Music: follower confirmed stop at %d ms", mark.offset.Milliseconds())
 					}
 				}
@@ -327,6 +331,7 @@ func (g *musicGroup) receive(ctx context.Context, p fullPlayer, t musicTrack, c 
 		return err
 	}
 	g.previousFollower = musicTrack{}
+	g.resumePolicy.source = musicTrack{}
 	g.previousStale = musicTrack{}
 	log.Printf("Full Music: group follower %s finished (%d bytes)", t.followerID, n)
 	return nil
