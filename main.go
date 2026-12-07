@@ -202,13 +202,19 @@ func run(ctx context.Context, l luna) {
 			if palette != nil {
 				// During native music let Quasar render the cover hue itself.
 				// It can immediately overlay listening, calls or notifications.
+				speechIdle := idleUntil.Load() > time.Now().UnixNano()
+				// A native preset only configures the music layer. A speech overlay
+				// (or a gap between speech events) must not reset that preset to
+				// random while this recording is still playing. Direct framebuffer
+				// writes below remain gated on a current idle speech observation.
+				playingReplacement := art.renderingNative.Load() || art.promotionCover.Load() != nil
 				var nativeColor *[3]float64
-				if rgb != nil && idleUntil.Load() > time.Now().UnixNano() && (art.renderingNative.Load() || art.promotionCover.Load() != nil || (replacement == nil && mix.pcm != "" && mix.stockPlayerAlone())) {
+				if playingReplacement || (replacement == nil && speechIdle && rgb != nil && mix.pcm != "" && mix.stockPlayerAlone()) {
 					nativeColor = rgb
 				}
 				_ = palette.update(ctx, nativeColor)
 				if nativeColor != nil && palette.active {
-					if replacement != nil {
+					if replacement != nil && speechIdle {
 						// The native renderer may acknowledge the palette before drawing its
 						// first lit group frame. Fill only a blank main panel and leave the
 						// firmware's logo and any active animation alone.
