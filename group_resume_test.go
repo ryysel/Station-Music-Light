@@ -147,3 +147,77 @@ func TestGroupResumeFinalSpeech(t *testing.T) {
 	frames <- map[string]any{"transcript": "включи другую песню", "final": true}
 	wait(false, false)
 }
+
+// The device attaches its request ID to the redirect, but reports its own
+// paused track and position (148345 / 7.33 s), not the Full Music bookmark.
+const pausedRedirectJSON = `{"name":"@@mm_semantic_frame","type":"server_action","payload":{"analytics":{"purpose":"multiroom_redirect"},"typed_semantic_frame":{"music_play_semantic_frame":{"location":{"user_iot_room_value":"everywhere"},"object_type":{"enum_value":"Track"},"object_id":{"string_value":"148345"},"offset_sec":{"double_value":7.33}}}}}`
+
+func TestPausedEverywhereRedirect(t *testing.T) {
+	const requestID = "10000000-0000-0000-0000-000000000001"
+	const otherID = "20000000-0000-0000-0000-000000000002"
+	at := time.Now().Truncate(time.Millisecond)
+	row := func(delay time.Duration, body string) string {
+		return "[1:2] [" + at.Add(delay).Format("2006-01-02 15:04:05.000") + "] " + body + "\n"
+	}
+	route := func(op, via, id string) string {
+		return "[sdk] [info] [directive_sequencer.cpp:767] routeDirective (id)" + op + " via " + via + ", vins=" + id
+	}
+	input := row(0, route("alice_request.TEXT_INPUT", "AliceCapability", requestID))
+	scope := row(time.Second, route("multiroom_semantic_frame", "MultiroomCapability", requestID))
+	frame := row(time.Second+time.Millisecond, "[multiroom] [info] [multiroom_capability.cpp:379] Multiroom semantic frame: "+pausedRedirectJSON)
+	selected := musicTrack{state: "active", group: "new", id: "148345"}
+	mark := groupBookmark{id: "25319594", session: sessionFingerprint("previous"), at: at.Add(-time.Hour), offset: 17704 * time.Millisecond}
+	for _, tc := range []struct {
+		name, log                string
+		active, gap, final, want bool
+	}{
+		{name: "paused text resume after a local choice and an hour", log: input + scope + frame, want: true},
+		{name: "playing local music is promoted", log: input + scope + frame, active: true},
+		{name: "no observation during solo replacement", log: input + scope + frame, gap: true},
+		{name: "explicit different words", log: input + scope + frame, final: true},
+		{name: "plain continue wins over a native route", log: input + row(time.Millisecond, "[info] [fast_command_classifier.cpp:26] Parsed frames=["+continueFrame+"]") + scope + frame},
+		{name: "named song without a pause point", log: input + scope + strings.Replace(frame, `,"offset_sec":{"double_value":7.33}`, "", 1)},
+		{name: "different room", log: input + scope + strings.Replace(frame, "everywhere", "here", 1)},
+		{name: "foreign response", log: input + strings.Replace(scope, requestID, otherID, 1) + frame},
+		{name: "stale answer after new title", log: input + row(500*time.Millisecond, route("alice_request.TEXT_INPUT", "AliceCapability", otherID)) + scope + frame},
+		{name: "unrelated native selection", log: input + scope + strings.Replace(frame, "148345", "99", 1)},
+		{name: "unattributed semantic body", log: input + frame},
+		{name: "unrelated source", log: input + scope + strings.Replace(frame, "multiroom_capability.cpp", "multiroom_preprocessor.cpp", 1)},
+		{name: "route alone", log: input + row(time.Second, route("start_multiroom", "MultiroomCapability", requestID))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "maind.log")
+			if err := os.WriteFile(path, []byte(tc.log), 0600); err != nil {
+				t.Fatal(err)
+			}
+			art := new(nativeArtwork)
+			if tc.final {
+				art.lastSpeech.Store(&resumeRequest{at: at.Add(250 * time.Millisecond)})
+			}
+			var l playerInputLog
+			var pause pausedRequest
+			before := at.Add(-100 * time.Millisecond)
+			if tc.gap {
+				before = at.Add(-time.Minute)
+			}
+			pause.observe(time.Time{}, before, !tc.active)
+			req := l.latest(path, art, at.Add(1500*time.Millisecond))
+			pause.observe(l.request, at.Add(100*time.Millisecond), !tc.active)
+			req = pause.resolve(req, selected)
+			g := new(musicGroup)
+			g.stopped.Store(&stoppedRecording{mark: mark, revision: "r"})
+			g.resumePolicy.localChoice = at.Add(-time.Minute)
+			ret := g.resumePolicy.choose(context.Background(), g, selected, req, at.Add(2*time.Second), true)
+			if tc.want {
+				if ret == nil || ret.local || ret.track.id != mark.id || ret.saved.mark.offset != mark.offset {
+					t.Fatalf("missing saved group: %+v", ret)
+				}
+				if again := g.resumePolicy.choose(context.Background(), g, selected, req, at.Add(3*time.Second), false); again != nil {
+					t.Fatal("request consumed twice")
+				}
+			} else if ret != nil && !ret.local {
+				t.Fatalf("stole native route: %+v", ret)
+			}
+		})
+	}
+}

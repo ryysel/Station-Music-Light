@@ -11,14 +11,18 @@ const groupResumeWindow = 5 * time.Minute
 type resumeRequest struct {
 	at               time.Time
 	play, everywhere bool
-	spotter          bool // local commands need not open an Alice request
+	scopedTrack      string // only for a typed redirect without a final phrase or a classifier decision
+	spotter          bool   // local commands need not open an Alice request
 }
 
 func (l *playerInputLog) latest(path string, art *nativeArtwork, now time.Time) resumeRequest {
-	// A native group route describes what the firmware decided to play. Only
-	// an explicit user phrase may override the five-minute/local-choice rule.
+	// A native group route describes what the firmware decided to play. A text
+	// redirect needs separate proof of prior pause; a final phrase wins.
 	available := l.read(path, now)
 	req := resumeRequest{at: l.request, play: available && l.has(continueFrame)}
+	if available && len(l.intents) == 0 {
+		req.scopedTrack = l.scopedTrack
+	}
 	if speech := art.lastSpeech.Load(); speech != nil && !speech.at.Before(l.request) {
 		req = *speech
 		// Recognizer final and classifier frame can describe one utterance.
@@ -37,9 +41,39 @@ type groupReturn struct {
 }
 type groupResumePolicy struct {
 	input                playerInputLog
+	pause                pausedRequest
 	previous             musicTrack
 	source               musicTrack // last actual follower stream, for rooms which didn't issue stop
 	localChoice, handled time.Time
+}
+
+// Remember whether the output was idle *before the request*. The stock
+// player is normally already running again when its group selection arrives.
+// A gap (e.g. while Full Music owned a solo output) is not evidence of pause.
+type pausedRequest struct{ since, lastSample, input, fromPause time.Time }
+
+func (p *pausedRequest) observe(at, now time.Time, idle bool) {
+	continuous := !p.lastSample.IsZero() && now.Sub(p.lastSample) >= 0 && now.Sub(p.lastSample) <= time.Second
+	if !at.Equal(p.input) {
+		p.input = at
+		p.fromPause = time.Time{}
+		if continuous && !p.since.IsZero() && !at.Before(p.since) && !at.After(now) {
+			p.fromPause = at
+		}
+	}
+	if !idle {
+		p.since = time.Time{}
+	} else if p.since.IsZero() || !continuous {
+		p.since = now
+	}
+	p.lastSample = now
+}
+func (p *pausedRequest) resolve(req resumeRequest, t musicTrack) resumeRequest {
+	if req.scopedTrack != "" && p.fromPause.Equal(req.at) && t.state == "active" && t.group != "" && t.id == req.scopedTrack {
+		req.play = true
+		req.everywhere = true
+	}
+	return req
 }
 
 func (r *groupResumePolicy) applies(mark groupBookmark, req resumeRequest) bool {
@@ -116,6 +150,9 @@ func (g *musicGroup) handleResume(ctx context.Context, p fullPlayer, t musicTrac
 		r.localChoice = now
 	}
 	req := r.input.latest(path, p.art, now)
+	idle := (t.quiet() || (t.followerID != "" && (t == r.source || t == g.previousStale))) && p.art.replacement.Load() == nil && groupQuiet()
+	r.pause.observe(r.input.request, now, idle)
+	req = r.pause.resolve(req, t)
 	fresh := t.id != "" && (t.id != r.previous.id || t.group != r.previous.group)
 	r.previous = t
 	// Some firmware leaves the former follower snapshot in place after stop.
@@ -146,7 +183,7 @@ func (g *musicGroup) handleResume(ctx context.Context, p fullPlayer, t musicTrac
 		return false, nil
 	}
 	plan.current = func() bool {
-		latest := r.input.latest(path, p.art, time.Now())
+		latest := r.pause.resolve(r.input.latest(path, p.art, time.Now()), t)
 		return latest.play && latest.at.Equal(req.at) && p.art.stopAt.Load() < req.at.UnixNano()
 	}
 	if plan.local {
