@@ -181,6 +181,28 @@ func TestGroupStopAndContinueKeepsReplacementPosition(t *testing.T) {
 		t.Fatal("advanced during handoff", got, ok)
 	}
 }
+func TestFreshTitleDoesNotSeekByDecoderStartupTime(t *testing.T) {
+	now := time.Now()
+	mark := groupBookmark{id: "42", at: now.Add(-time.Minute), offset: 3801 * time.Millisecond, transferred: true, session: "previous"}
+	for _, group := range []string{"", "new-group"} {
+		track := musicTrack{id: mark.id, group: group}
+		for _, tc := range []struct {
+			source string
+			resume int64
+			want   time.Duration
+		}{
+			{"estimated", 0, 0},
+			{"player", 0, 5539 * time.Millisecond},
+			{"estimated", now.UnixNano(), mark.offset},
+		} {
+			got, why := mark.handoff(track, tc.resume, now, 5539*time.Millisecond, tc.source)
+			if got != tc.want {
+				t.Fatalf("group=%q source=%s: %v (%s), want %v", group, tc.source, got, why, tc.want)
+			}
+		}
+	}
+}
+
 func TestDeviceSubsecondPauseAge(t *testing.T) {
 	now := time.Date(2026, 12, 6, 11, 6, 32, 0, time.UTC)
 	line := []byte("[1915:11293] [2026-12-06 11:06:31.493] [media] [info] [g.cpp:368] [audio stream=25319594 mark=fixture] pause (position 9085 updated 646ms ago)")

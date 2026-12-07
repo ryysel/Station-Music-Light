@@ -38,6 +38,18 @@ func (b groupBookmark) position(t musicTrack, resumeAt int64, now time.Time) (ti
 	return 0, "", false
 }
 
+// A new zero-offset selection of a previously stopped title is not a resume.
+// A real pause measurement can locate its handoff; decoder startup time cannot.
+func (b groupBookmark) handoff(t musicTrack, resumeAt int64, now time.Time, pos time.Duration, source string) (time.Duration, string) {
+	if offset, reason, ok := b.position(t, resumeAt, now); ok {
+		return offset, reason
+	}
+	if b.id != "" && b.id == t.id && !b.promotion && t.offsetMS == 0 && source == "estimated" {
+		return 0, "fresh selection"
+	}
+	return pos, source
+}
+
 func (g *musicGroup) forgetRecording() {
 	if g.cached != nil {
 		g.cached.Close()

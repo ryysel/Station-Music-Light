@@ -280,9 +280,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		mark := g.bookmark
 		g.bookmark = groupBookmark{}
 		nativeOffset := pos
-		if offset, reason, ok := mark.position(t, resumeAt, time.Now()); ok {
-			pos, source = offset, reason
-		}
+		pos, source = mark.handoff(t, resumeAt, time.Now(), pos, source)
 		if pos < 0 || pos+time.Second >= duration {
 			return errors.New("group playhead outside recording")
 		}

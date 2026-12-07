@@ -261,9 +261,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	soloResult := p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
-			if pos, why, ok := group.bookmark.position(t, resumeAt, time.Now()); ok {
-				offset, source = pos, why
-			}
+			offset, source = group.bookmark.handoff(t, resumeAt, time.Now(), offset, source)
 			group.bookmark = groupBookmark{}
 		}
 		if offset >= duration {
