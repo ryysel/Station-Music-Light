@@ -240,6 +240,14 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	if err != nil {
 		return err
 	}
+	// The native queue can accept next while its group output is paused. Only
+	// the leader which actually started this group may restore that route.
+	var started time.Time
+	defer func() {
+		if !started.IsZero() && ctx.Err() == nil {
+			p.restoreNextRoute(ctx, groupLog, t.id, started)
+		}
+	}()
 	defer func() {
 		for _, c := range peers {
 			c.Close()
@@ -373,6 +381,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 				results <- result{m.Bytes, e}
 			}(c)
 		}
+		started = time.Now()
 		log.Printf("Full Music: group track %s: %d stations, offset %d ms (%s)", t.id, len(peers)+1, pos.Milliseconds(), source)
 		// Do not make network delivery wait for the leader's hardware clock.
 		ahead, writer, err := os.Pipe()
@@ -404,8 +413,10 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		if native != nil {
 			p.art.renderingNative.Store(true)
 			defer p.art.renderingNative.Store(false)
+			p.art.promotionCover.Store(nil)
 			n, err = native.groupPlay(play, start, prefix, ahead, func() { ahead.Close() }, pos, duration)
 		} else {
+			p.art.promotionCover.Store(nil)
 			n, err = pcm.play(play, start, prefix, ahead)
 		}
 		ahead.Close()

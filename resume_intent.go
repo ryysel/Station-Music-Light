@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -12,8 +14,12 @@ import (
 var classifiedFrame = regexp.MustCompile(`^\[\d+:\d+\] \[([^\]]+)\] \[info\] \[fast_command_classifier\.cpp:\d+\] Parsed frames=\[([^\]]*)\]$`)
 
 func classifiedContinue(path string, stopped, selected time.Time) int64 {
+	return classifiedPlayerIntent(path, stopped, selected, "personal_assistant.scenarios.player.continue")
+}
+
+func classifiedPlayerIntent(path string, stopped, selected time.Time, intent string) int64 {
 	var request, frame time.Time
-	var resume bool
+	var matches bool
 	visit := func(line []byte) {
 		var m [][]byte
 		classification := bytes.Contains(line, []byte("] Parsed frames=["))
@@ -32,7 +38,7 @@ func classifiedContinue(path string, stopped, selected time.Time) int64 {
 		if classification {
 			if !ts.Before(frame) {
 				frame = ts
-				resume = string(m[2]) == "personal_assistant.scenarios.player.continue"
+				matches = slices.Contains(strings.Split(string(m[2]), ", "), intent)
 			}
 			return
 		}
@@ -42,7 +48,7 @@ func classifiedContinue(path string, stopped, selected time.Time) int64 {
 	}
 	var rotated, active logCursor
 	rotated.read(path+".1", visit)
-	if !active.read(path, visit) || !resume || request.IsZero() || frame.Before(request) || frame.Sub(request) > 5*time.Second {
+	if !active.read(path, visit) || !matches || request.IsZero() || frame.Before(request) || frame.Sub(request) > 5*time.Second {
 		return 0
 	}
 	return frame.UnixNano()

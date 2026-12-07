@@ -1,5 +1,5 @@
 name: airplay/music-light
-version: 0.2.3
+version: 0.2.3+route.1
 license: MIT
 homepage: https://github.com/ryysel/Station-Music-Light
 description: Оригинальные версии треков и подсветка в цвет обложки на поддерживаемых моделях.

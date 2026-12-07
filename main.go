@@ -194,7 +194,7 @@ func run(ctx context.Context, l luna) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			replacement := art.replacement.Load()
+			replacement := art.displayTrack()
 			if replacement == nil {
 				lit = nil
 			}
@@ -203,13 +203,19 @@ func run(ctx context.Context, l luna) {
 				// During native music let Quasar render the cover hue itself.
 				// It can immediately overlay listening, calls or notifications.
 				var nativeColor *[3]float64
-				if rgb != nil && idleUntil.Load() > time.Now().UnixNano() && (art.renderingNative.Load() || (replacement == nil && mix.pcm != "" && mix.stockPlayerAlone())) {
+				if rgb != nil && idleUntil.Load() > time.Now().UnixNano() && (art.renderingNative.Load() || art.promotionCover.Load() != nil || (replacement == nil && mix.pcm != "" && mix.stockPlayerAlone())) {
 					nativeColor = rgb
 				}
 				_ = palette.update(ctx, nativeColor)
 				if nativeColor != nil && palette.active {
-					if owned {
-						_ = lights.off(ctx)
+					if replacement != nil {
+						// The native renderer may acknowledge the palette before drawing its
+						// first lit group frame. Fill only a blank main panel and leave the
+						// firmware's logo and any active animation alone.
+						if hold, err := lights.fb.fillMusicGap(*nativeColor); err == nil {
+							owned = hold
+						}
+					} else if owned && lights.off(ctx) == nil {
 						owned = false
 					}
 					continue

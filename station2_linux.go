@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	station2FBPath  = "/dev/fb0"
-	station2FBSize  = "/sys/class/graphics/fb0/virtual_size"
-	station2FBDepth = "/sys/class/graphics/fb0/bits_per_pixel"
-	station2LEDs    = 89
+	station2FBPath    = "/dev/fb0"
+	station2FBSize    = "/sys/class/graphics/fb0/virtual_size"
+	station2FBDepth   = "/sys/class/graphics/fb0/bits_per_pixel"
+	station2LEDs      = 89
+	station2PanelLEDs = 84
 )
 
 type framebufferLED struct {
@@ -146,7 +147,7 @@ func (f *framebufferLED) Colors(_ context.Context, colors []string) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(current, f.lastFrame) && len(bytes.Trim(current, "\x00")) != 0 {
+	if (f.lastFrame == nil || !bytes.HasPrefix(current, f.lastFrame)) && len(bytes.Trim(current, "\x00")) != 0 {
 		f.lastFrame = nil
 		return errFramebufferBusy
 	}
@@ -159,6 +160,41 @@ func (f *framebufferLED) Colors(_ context.Context, colors []string) error {
 	return nil
 }
 
+// Keep the cover visible only while the music renderer has no main-panel
+// frame. The five logo pixels are owned by the firmware, including during
+// a music handoff. Treat the RGBW white channel as illuminated too.
+func (f *framebufferLED) fillMusicGap(rgb [3]float64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, err := f.currentFrame()
+	if err != nil {
+		return false, err
+	}
+	main := current[:station2PanelLEDs*f.bytesPerPixel]
+	if !bytes.HasPrefix(current, f.lastFrame) || f.lastFrame == nil {
+		f.lastFrame = nil
+		if len(bytes.Trim(main, "\x00")) != 0 {
+			return false, nil
+		}
+	}
+	peak := max(rgb[0], rgb[1], rgb[2])
+	if peak <= 0 {
+		return false, f.releaseLocked()
+	}
+	pixel := make([]byte, f.bytesPerPixel)
+	for i, v := range rgb {
+		pixel[i] = byte(0.35 * 255 * v / peak)
+	}
+	fill := bytes.Repeat(pixel, station2PanelLEDs)
+	if !bytes.Equal(main, fill) {
+		if err := f.writePixels(fill); err != nil {
+			return false, err
+		}
+	}
+	f.lastFrame = fill
+	return true, nil
+}
+
 func (f *framebufferLED) releaseLocked() error {
 	if f.lastFrame == nil {
 		return nil
@@ -167,7 +203,8 @@ func (f *framebufferLED) releaseLocked() error {
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(current, f.lastFrame) {
+	if bytes.HasPrefix(current, f.lastFrame) {
+		current = current[:len(f.lastFrame)]
 		clear(current)
 		if err := f.writePixels(current); err != nil {
 			return err

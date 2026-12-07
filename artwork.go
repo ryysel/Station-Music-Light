@@ -195,7 +195,8 @@ func nativeTrack() musicTrack {
 }
 
 type nativeArtwork struct {
-	rooms           *musicGroup // immutable route configuration, set before starting the player
+	rooms           *musicGroup                // immutable route configuration, set before starting the player
+	promotionCover  atomic.Pointer[musicTrack] // same recording between solo teardown and group preparation
 	renderingNative atomic.Bool
 	nativeMusic     atomic.Bool      // firmware music renderer selected for Station 2
 	promoteAt       atomic.Int64     // fresh firmware request to change the playback route
@@ -206,8 +207,15 @@ type nativeArtwork struct {
 	replacement     atomic.Pointer[musicTrack]
 }
 
-func (a *nativeArtwork) coverURL() string {
+func (a *nativeArtwork) displayTrack() *musicTrack {
 	if t := a.replacement.Load(); t != nil {
+		return t
+	}
+	return a.promotionCover.Load()
+}
+
+func (a *nativeArtwork) coverURL() string {
+	if t := a.displayTrack(); t != nil {
 		return t.cover
 	}
 	paths, _ := filepath.Glob("/proc/asound/card*/pcm*p/sub*/status")
@@ -377,7 +385,7 @@ func (a *nativeArtwork) watch(ctx context.Context, useAccents bool) {
 			return
 		case now := <-ticker.C:
 			url := a.coverURL()
-			if t := a.replacement.Load(); t != nil && url == "" && numericID.MatchString(t.id) {
+			if t := a.displayTrack(); t != nil && url == "" && numericID.MatchString(t.id) {
 				if lookupID != t.id || (lookupCover == "" && !now.Before(lookupRetry)) {
 					lookupID = t.id
 					lookupRetry = now.Add(15 * time.Second)
@@ -414,7 +422,7 @@ func (a *nativeArtwork) watch(ctx context.Context, useAccents bool) {
 			}
 			color = &rgb
 			cached = url
-			if t := a.replacement.Load(); a.coverURL() == url || (t != nil && lookupCover == url && lookupID == t.id) {
+			if t := a.displayTrack(); a.coverURL() == url || (t != nil && lookupCover == url && lookupID == t.id) {
 				a.color.Store(color)
 			}
 		}

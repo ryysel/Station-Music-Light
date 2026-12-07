@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"log"
 	"regexp"
 	"time"
 )
@@ -70,4 +72,49 @@ func (g *musicGroup) confirmedRoute(path string, at time.Time, now time.Time) st
 		return ""
 	}
 	return token
+}
+
+// Alice has already advanced the queue. Do not send another next or seek the
+// new song. Reapply the group route only to a newly selected solo track, and
+// recheck the request and track again when the native command is ready.
+func (p fullPlayer) restoreNextRoute(ctx context.Context, path, previous string, started time.Time) {
+	const nextFrame = "personal_assistant.scenarios.player.next_track"
+	intent := classifiedPlayerIntent(path, started, time.Now(), nextFrame)
+	if intent == 0 || p.art.stopAt.Load() >= intent {
+		return
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		track := p.state()
+		if track.group != "" || track.state == "airplay" || track.state == "other" || p.art.stopAt.Load() >= intent {
+			return
+		}
+		if track.id != "" && track.id != previous {
+			allowed := func() bool {
+				current := p.state()
+				return ctx.Err() == nil && current.state == "active" && current.id == track.id && current.group == "" && p.art.stopAt.Load() < intent && classifiedPlayerIntent(path, started, time.Now(), nextFrame) == intent
+			}
+			if !allowed() {
+				return
+			}
+			if err := p.command(ctx, "играй везде", allowed); err != nil {
+				log.Printf("Full Music: next group route: %v", err)
+				return
+			}
+			log.Printf("Full Music: requested group route for next track %s", track.id)
+			// Give the stock player time to publish the new route before the catalogue
+			// watcher considers a solo handoff of the same recording.
+			until := time.Now().Add(4 * time.Second)
+			for time.Now().Before(until) && waitFor(ctx, 120*time.Millisecond) {
+				s := p.state()
+				if s.id != track.id || s.group != "" || p.art.stopAt.Load() >= intent {
+					break
+				}
+			}
+			return
+		}
+		if !waitFor(ctx, 100*time.Millisecond) {
+			return
+		}
+	}
 }

@@ -258,6 +258,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 	if group != nil {
 		resumeAt = group.bookmark.resumeIntent(t, p.art, observed)
 	}
+	defer p.art.promotionCover.Store(nil)
 	soloResult := p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
