@@ -35,16 +35,25 @@ type mediaCapabilities struct {
 }
 
 func getMediaCapabilities(ctx context.Context) mediaCapabilities {
-	var result mediaCapabilities
-	if path := mediaTool(); path != "" {
-		limited, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		b, e := exec.CommandContext(limited, path, "capabilities").Output()
-		if e == nil && json.Unmarshal(b, &result) == nil && result.API == 1 {
-			return result
-		}
+	path := mediaTool()
+	if path == "" {
+		return mediaCapabilities{}
 	}
-	return mediaCapabilities{}
+	// This one-time discovery starts a cold executable. On a busy station a
+	// scheduling delay must not disable replacement for the entire invocation.
+	limited, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(limited, path, "capabilities").Output()
+	if err != nil {
+		log.Printf("Full Music: Luna media capabilities unavailable: %v", err)
+		return mediaCapabilities{}
+	}
+	var result mediaCapabilities
+	if err = json.Unmarshal(b, &result); err != nil || result.API != 1 {
+		log.Print("Full Music: unsupported Luna media capability response")
+		return mediaCapabilities{}
+	}
+	return result
 }
 
 type outputEvent struct {
