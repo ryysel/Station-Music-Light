@@ -18,14 +18,17 @@ type fullPlayer struct {
 	interrupts *atomic.Uint64
 }
 
-func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64) {
+func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64, clockedPCM bool) {
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var store indexStore
 	done := make(chan struct{})
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
 	p := fullPlayer{replacementTrack, quasarText, art, interrupts}
-	group := loadGroup()
+	var group *musicGroup
+	if clockedPCM {
+		group = loadGroup()
+	}
 	if group != nil {
 		art.rooms = group
 		group.store = &store
@@ -285,7 +288,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if media != nil {
 			p.art.renderingNative.Store(true)
 			defer p.art.renderingNative.Store(false)
-			err = media.play(limited, time.Now(), offset, duration)
+			err = media.startPlayback(limited, time.Now(), false)
 			media.close()
 			played = media.last - offset
 			if err == nil {

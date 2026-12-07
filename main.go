@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -148,9 +149,10 @@ func run(ctx context.Context, l luna) {
 	var interrupts atomic.Uint64
 	workers.Add(1)
 	go func() { defer workers.Done(); observeSpeech(ctx, l, &idleUntil, &interrupts, &art) }()
-	if fullMusicEnabled() {
+	caps := getMediaCapabilities(ctx)
+	if caps.API == 1 && caps.Decode && caps.Output && fullMusicEnabled() {
 		workers.Add(1)
-		go func() { defer workers.Done(); runFullMusic(ctx, &art, &interrupts) }()
+		go func() { defer workers.Done(); runFullMusic(ctx, &art, &interrupts, caps.PCM) }()
 	}
 	lights, err := deviceOutput(ctx, l)
 	if err != nil {
@@ -161,19 +163,15 @@ func run(ctx context.Context, l luna) {
 		return
 	}
 	if lights.fb != nil {
-		art.nativeMusic.Store(true)
+		art.nativeMusic.Store(caps.Native)
 		defer lights.fb.Close()
 	}
 	var palette *stationPalette
-	if lights.fb != nil {
-		palette = discoverPalette()
-		defer func() {
-			if palette != nil {
-				palette.nextCheck = time.Time{}
-				_ = palette.update(context.Background(), nil)
-			}
-		}()
+	if lights.fb != nil && caps.Palette {
+		palette = &stationPalette{}
+		defer palette.close()
 	}
+
 	var mix playbackMix
 	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
 		mix, _ = parsePlaybackMix(string(conf))
@@ -258,10 +256,6 @@ func run(ctx context.Context, l luna) {
 	}
 }
 func main() {
-	if len(os.Args) == 3 && os.Args[1] == "--guard-native-music" {
-		guardNative(os.Args[2])
-		return
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	l := luna{strings.TrimRight(os.Getenv("LUNA_API_URL"), "/"), os.Getenv("LUNA_API_TOKEN"), &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -269,6 +263,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Start this plugin through Luna")
 		os.Exit(1)
 	}
-	recoverNative()
+	if path := mediaTool(); path != "" {
+		limited, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = exec.CommandContext(limited, path, "recover").Run()
+		cancel()
+	}
 	run(ctx, l)
 }

@@ -8,18 +8,7 @@ mkdir -p "$out" build
 # Go can reuse an existing output by build ID, even after UPX packs it.
 # Always build into a fresh location and publish only the checked ELF.
 stage=$(mktemp -d build/.pack.XXXXXX)
-trap 'rm -f "$stage/music-light" "$stage/group-pcm-armhf" "$stage/group-pcm-arm64"; rmdir "$stage"' EXIT
-if test -n "${GROUP_PCM_PREBUILT:-}"; then
-    cp "$GROUP_PCM_PREBUILT/group-pcm-armhf" "$GROUP_PCM_PREBUILT/group-pcm-arm64" "$stage/"
-else
-    native/build.sh "$stage"
-fi
-# YAM accepts regular tar records only. Some linkers leave sparse page
-# alignment holes in the arm64 ELF, which the packer otherwise encodes as S.
-for abi in armhf arm64; do
-    cat "$stage/group-pcm-$abi" > "build/group-pcm-$abi"
-    chmod 755 "build/group-pcm-$abi"
-done
+trap 'rm -f "$stage/music-light"; rmdir "$stage"' EXIT
 for pair in 'arm64 aarch64-unknown-linux-musl' 'arm armv7-unknown-linux-musleabihf'; do
     set -- $pair
     mkdir -p "build/$2"

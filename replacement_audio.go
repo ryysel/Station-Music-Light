@@ -23,14 +23,8 @@ func fullMusicEnabled() bool {
 			return false
 		}
 	}
-	for _, program := range []string{quasarDir + "/q", "aplay"} {
-		if _, err := exec.LookPath(program); err != nil {
-			return false
-		}
-	}
-	_, native := exec.LookPath(quasarDir + "/maind")
-	_, mpg := exec.LookPath("mpg123")
-	return native == nil || mpg == nil
+	_, err := exec.LookPath(quasarDir + "/q")
+	return err == nil
 }
 
 // Unlink the temporary file immediately. No persistent audio cache, even if
@@ -75,23 +69,6 @@ type pcmCount struct{ bytes int64 }
 
 func (c *pcmCount) Write(b []byte) (int, error) { c.bytes += int64(len(b)); return len(b), nil }
 
-// This Quasar utility may exit successfully without decoding the stream.
-// Keep only the EOS flag and enough bytes to match a marker split across writes.
-type decoderEvents struct {
-	tail []byte
-	eos  bool
-}
-
-func (e *decoderEvents) Write(p []byte) (int, error) {
-	const marker = "EOS: end of stream"
-	if !e.eos {
-		b := append(e.tail, p...)
-		e.eos = bytes.Contains(b, []byte(marker))
-		e.tail = append(e.tail[:0], b[max(0, len(b)-len(marker)+1):]...)
-	}
-	return len(p), nil
-}
-
 // Keep a single decoder under pipe backpressure from the first playable frames
 // through the final frame. Only ALSA starts after the native pause is confirmed.
 type pcmDecoder struct {
@@ -99,37 +76,25 @@ type pcmDecoder struct {
 	cmd         *exec.Cmd
 	pipe        *os.File
 	pcm         io.Reader
-	events      *decoderEvents
-	mpg         bool
-	waited      bool
+
+	waited bool
 }
 
-func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, error) {
+func startDecoder(ctx context.Context, file *os.File) (*pcmDecoder, error) {
 	rd, wr, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	defer wr.Close()
-	const pipeline = "filesrc location=/proc/self/fd/3 ! decodebin ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=2,rate=48000 ! fdsink fd=4 sync=false"
-	var cmd *exec.Cmd
-	events := new(decoderEvents)
-	if mpg {
-		cmd = exec.CommandContext(ctx, "mpg123", "-q", "--stereo", "-r", "48000", "-e", "s16", "-s", "/proc/self/fd/3")
-		cmd.ExtraFiles = []*os.File{file}
-		cmd.Stdout = wr
-	} else {
-		cmd = exec.CommandContext(ctx, quasarDir+"/maind", "--gst-launch", pipeline)
-		cmd.Dir = quasarDir
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "LD_LIBRARY_PATH=" + quasarDir + ":" + quasarDir + "/libs"}
-		cmd.ExtraFiles = []*os.File{file, wr}
-		cmd.Stdout = events
-	}
-	cmd.Stderr = events
-	if err := cmd.Start(); err != nil {
+	cmd := exec.CommandContext(ctx, mediaTool(), "decode")
+	cmd.ExtraFiles = []*os.File{file}
+	cmd.Stdout = wr
+	cmd.Stderr = os.Stderr
+	if err = cmd.Start(); err != nil {
 		rd.Close()
 		return nil, err
 	}
-	return &pcmDecoder{cmd: cmd, pipe: rd, pcm: io.LimitReader(rd, maxDecoded+1), events: events, mpg: mpg}, nil
+	return &pcmDecoder{cmd: cmd, pipe: rd, pcm: io.LimitReader(rd, maxDecoded+1)}, nil
 }
 func (d *pcmDecoder) close() {
 	d.pipe.Close()
@@ -143,13 +108,10 @@ func (d *pcmDecoder) eof() error {
 	d.pipe.Close()
 	err := d.cmd.Wait()
 	d.waited = true
-	if err == nil && !d.mpg && !d.events.eos {
-		return fmt.Errorf("missing decoder EOS")
-	}
 	return err
 }
-func primeDecoder(ctx context.Context, f *os.File, mpg bool) (*pcmDecoder, error) {
-	d, err := startDecoder(ctx, f, mpg)
+func openRecording(ctx context.Context, f *os.File) (*pcmDecoder, error) {
+	d, err := startDecoder(ctx, f)
 	if err != nil {
 		return nil, err
 	}
@@ -160,16 +122,6 @@ func primeDecoder(ctx context.Context, f *os.File, mpg bool) (*pcmDecoder, error
 	}
 	d.pcm = io.MultiReader(bytes.NewReader(prefix), d.pcm)
 	return d, nil
-}
-func openRecording(ctx context.Context, f *os.File) (*pcmDecoder, error) {
-	d, err := primeDecoder(ctx, f, false)
-	if err == nil || ctx.Err() != nil {
-		return d, err
-	}
-	if _, e := exec.LookPath("mpg123"); e != nil {
-		return nil, err
-	}
-	return primeDecoder(ctx, f, true)
 }
 func (d *pcmDecoder) duration() (time.Duration, error) {
 	n, err := io.Copy(io.Discard, d.pcm)
@@ -190,7 +142,7 @@ func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (
 		return 0, err
 	}
 	var count pcmCount
-	player := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
+	player := exec.CommandContext(ctx, mediaTool(), "pcm-now")
 	player.Stdin = io.TeeReader(d.pcm, &count)
 	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
 	// bounded kill fallback for an unresponsive player.

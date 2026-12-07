@@ -5,52 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
-
-func TestNativeEventsBelongToTheirStream(t *testing.T) {
-	message := func(player, stream string, kind, state uint64) []byte {
-		desc := paletteBytes(paletteBytes(nil, 2, []byte(player)), 3, []byte(stream))
-		audio := paletteInt(nil, 28, 18684)
-		payload := paletteInt(paletteInt(nil, 1, kind), 2, state)
-		payload = paletteBytes(paletteBytes(payload, 3, audio), 4, desc)
-		return paletteInt(paletteBytes(nil, 252, payload), 253, 127)
-	}
-	if got := nativeEvent(message(nativeOwner, "own", 2, 3), "own"); got != (mediaEvent{3, 18684 * time.Millisecond}) {
-		t.Fatal(got)
-	}
-	for _, b := range [][]byte{message("stock", "own", 1, 3), message(nativeOwner, "old", 1, 5), message(nativeOwner, "own", 5, 4), {0xff}, {0x12, 255}} {
-		if v := nativeEvent(b, "own"); v.state != 0 {
-			t.Fatal(v)
-		}
-	}
-}
-func TestNativeOutputAbortsOnShortGroupStream(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	s := nativeSong{Conn: a}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	n, e := s.groupPlay(ctx, time.Now().Add(time.Hour), []byte{1, 2, 3}, bytes.NewReader(nil), func() {}, 0, time.Minute)
-	if e == nil || n != 3 || ctx.Err() != nil {
-		t.Fatalf("n=%d err=%v ctx=%v", n, e, ctx.Err())
-	}
-}
-
-func TestNativeMixerBufferTime(t *testing.T) {
-	for _, tc := range []struct {
-		params string
-		want   time.Duration
-	}{{"rate: 48000 (48000/1)\nbuffer_size: 7680\n", 160 * time.Millisecond}, {"rate: 48000 (48000/1)\nperiod_size: 960\nbuffer_size: 7680\n", 120 * time.Millisecond}, {"closed", 0}, {"rate: 0\nbuffer_size: 7680", 0}, {"rate: 48000\nbuffer_size: 2000000", 0}} {
-		if got := musicBufferTime(tc.params); got != tc.want {
-			t.Fatal(got)
-		}
-	}
-}
 
 func TestRecordingDigestCoversTheWholeFileWithoutMovingTheDecoder(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "recording")
@@ -77,5 +36,39 @@ func TestRecordingDigestCoversTheWholeFileWithoutMovingTheDecoder(t *testing.T) 
 	}
 	if recordingDigest(f) == want {
 		t.Fatal("accepted changed bytes for same catalog entry")
+	}
+}
+
+// The renderer must stop on a short group source even if the helper still
+// considers the native stream playing. The parent context remains usable.
+func TestNativeOutputAbortsOnShortGroupStream(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "media-io")
+	script := `#!/bin/sh
+printf '%s\n' '{"state":"ready"}'
+read -r start || exit 0
+printf '%s\n' '{"state":"playing","position_ms":0}'
+cat >/dev/null
+printf '%s\n' '{"state":"stopped","final":true}'
+`
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUNA_MEDIA_IO", helper)
+	f, e := os.CreateTemp(dir, "tone")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	song, e := prepareNative(ctx, musicTrack{id: "42"}, f, 0, time.Minute)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer song.close()
+	n, e := song.groupPlay(ctx, time.Now(), []byte{1, 2, 3}, bytes.NewReader(nil), func() {}, 0, time.Minute)
+	if e == nil || n != 3 || ctx.Err() != nil {
+		t.Fatalf("n=%d err=%v ctx=%v", n, e, ctx.Err())
 	}
 }

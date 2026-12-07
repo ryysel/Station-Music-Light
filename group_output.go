@@ -5,63 +5,35 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"debug/elf"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// The plugin may be AArch64 even when the firmware PCM libraries are armhf.
-// Select the helper matching the firmware player, not the Go executable.
-func groupOutputPath() (string, error) {
-	aplay, err := exec.LookPath("aplay")
-	if err != nil {
-		return "", err
-	}
-	image, err := elf.Open(aplay)
-	if err != nil {
-		return "", err
-	}
-	defer image.Close()
-	arch := ""
-	switch image.Machine {
-	case elf.EM_ARM:
-		arch = "armhf"
-	case elf.EM_AARCH64:
-		arch = "arm64"
-	default:
-		return "", errors.New("unsupported firmware PCM ABI")
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(filepath.Dir(self), "group-pcm-"+arch), nil
-}
-
 func playGroupPCM(ctx context.Context, start time.Time, prefix []byte, stream io.Reader, output string) (int64, error) {
-	var err error
-	if output == "" {
-		output, err = groupOutputPath()
-		if err != nil {
-			return 0, err
-		}
-	}
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
 		return 0, err
 	}
 	deadline := ts.Nano() + time.Until(start).Nanoseconds()
-	cmd := exec.CommandContext(ctx, output, strconv.FormatInt(deadline, 10))
+	args := []string{strconv.FormatInt(deadline, 10)}
+	if output == "" {
+		output = mediaTool()
+		if output == "" {
+			return 0, errors.New("Luna clocked PCM unavailable")
+		}
+		args = append([]string{"pcm"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, output, args...)
 	cmd.Stderr = log.Writer()
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second

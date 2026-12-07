@@ -77,7 +77,7 @@ exit 1
 		t.Fatal(e)
 	}
 	wr.Close()
-	d := &pcmDecoder{pipe: rd, pcm: rd, cmd: cmd, mpg: true}
+	d := &pcmDecoder{pipe: rd, pcm: rd, cmd: cmd}
 	defer d.close()
 	members := []string{"127.0.0.21", "127.0.0.22", "127.0.0.23", "127.0.0.24"}
 	track := musicTrack{id: "25319594", state: "active", group: "fixture", offsetMS: 10}
