@@ -1,7 +1,7 @@
 id = "airplay.music-light"
 name = "Full Music — музыка и свет"
-version = "0.2.3-rc.1"
-description = "Оригинальные версии треков и подсветка в цвет обложки на поддерживаемых моделях."
+version = "0.2.3"
+description = "Треки без цензуры в Яндекс Музыке, мультирум и подсветка в цвет обложки. Нужна Luna 0.2.43."
 entry = "bin/music-light"
 permissions = ["exec", "audio", "led", "ipc.speech"]
 
