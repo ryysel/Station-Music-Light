@@ -1,0 +1,31 @@
+name: Full Music checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+      - name: Check manifests and formatting
+        run: |
+          ./package.sh --check
+          go mod download
+          go mod verify
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+      - run: go vet ./...
+      - run: go test -race -shuffle=on -count=1 ./...
+      - name: Cross-compile both station architectures
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+        run: |
+          GOARCH=arm64 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/music-arm64" .
+          GOARCH=arm GOARM=7 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/music-armv7" .
