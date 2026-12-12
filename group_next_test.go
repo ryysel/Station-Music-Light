@@ -11,9 +11,14 @@ import (
 func TestNextFromReplacementGroupRestoresOnlyNewSoloSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name, frame, id, group string
+		first                  musicTrack
 		stopped, changed, want bool
 	}{
 		{name: "local next", frame: "personal_assistant.scenarios.player.next_track, personal_assistant.scenarios.quasar.go_forward", id: "42", want: true},
+		{name: "old group snapshot then solo", frame: "personal_assistant.scenarios.player.next_track", first: musicTrack{state: "active", id: "21", group: "old"}, id: "42", want: true},
+		{name: "same song in another group", frame: "personal_assistant.scenarios.player.next_track", first: musicTrack{state: "active", id: "21", group: "other"}, id: "42"},
+		{name: "new song already routed", frame: "personal_assistant.scenarios.player.next_track", first: musicTrack{state: "active", id: "42", group: "old"}, id: "42"},
+		{name: "follower snapshot", frame: "personal_assistant.scenarios.player.next_track", first: musicTrack{state: "active", followerID: "42", group: "old"}, id: "42"},
 		{name: "already grouped", frame: "personal_assistant.scenarios.player.next_track", id: "42", group: "group"},
 		{name: "new title", id: "42"}, {name: "stopped", frame: "personal_assistant.scenarios.player.next_track", id: "42", stopped: true},
 		{name: "changed while client connects", frame: "personal_assistant.scenarios.player.next_track", id: "42", changed: true},
@@ -27,7 +32,15 @@ func TestNextFromReplacementGroupRestoresOnlyNewSoloSelection(t *testing.T) {
 			}
 			state := musicTrack{state: "active", id: tc.id, group: tc.group}
 			sent := false
-			p := fullPlayer{art: &nativeArtwork{}, state: func() musicTrack { return state }}
+			first := tc.first
+			p := fullPlayer{art: &nativeArtwork{}, state: func() musicTrack {
+				if first.state != "" {
+					initial := first
+					first = musicTrack{}
+					return initial
+				}
+				return state
+			}}
 			if tc.stopped {
 				p.art.stopAt.Store(now.UnixNano())
 			}
@@ -44,7 +57,7 @@ func TestNextFromReplacementGroupRestoresOnlyNewSoloSelection(t *testing.T) {
 				}
 				return nil
 			}
-			p.restoreNextRoute(context.Background(), path, "21", now.Add(-3*time.Second))
+			p.restoreNextRoute(context.Background(), path, musicTrack{id: "21", group: "old"}, now.Add(-3*time.Second))
 			if sent != tc.want {
 				t.Fatal(sent)
 			}

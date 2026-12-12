@@ -77,24 +77,39 @@ func (g *musicGroup) confirmedRoute(path string, at time.Time, now time.Time) st
 // Alice has already advanced the queue. Do not send another next or seek the
 // new song. Reapply the group route only to a newly selected solo track, and
 // recheck the request and track again when the native command is ready.
-func (p fullPlayer) restoreNextRoute(ctx context.Context, path, previous string, started time.Time) {
+func (p fullPlayer) restoreNextRoute(ctx context.Context, path string, previous musicTrack, started time.Time) {
 	const nextFrame = "personal_assistant.scenarios.player.next_track"
 	intent := classifiedPlayerIntent(path, started, time.Now(), nextFrame)
 	if intent == 0 || p.art.stopAt.Load() >= intent {
 		return
 	}
 	deadline := time.Now().Add(4 * time.Second)
+	waitingForSelection := false
 	for ctx.Err() == nil && time.Now().Before(deadline) {
 		track := p.state()
-		if track.group != "" || track.state == "airplay" || track.state == "other" || p.art.stopAt.Load() >= intent {
+		if track.state == "airplay" || track.state == "other" || p.art.stopAt.Load() >= intent {
 			return
 		}
-		if track.id != "" && track.id != previous {
+		// The previous grouped directive can still be visible as the old
+		// output closes. Only that exact selection may be stale. Never
+		// override a new group, even if it plays the same recording.
+		if track.group != "" {
+			if track.id == "" || track.id != previous.id || track.group != previous.group {
+				log.Print("Full Music: next group route: native group selected")
+				return
+			}
+			if !waitingForSelection {
+				log.Print("Full Music: next group route: waiting for previous selection to clear")
+				waitingForSelection = true
+			}
+		}
+		if track.id != "" && track.id != previous.id {
 			allowed := func() bool {
 				current := p.state()
 				return ctx.Err() == nil && current.state == "active" && current.id == track.id && current.group == "" && p.art.stopAt.Load() < intent && classifiedPlayerIntent(path, started, time.Now(), nextFrame) == intent
 			}
 			if !allowed() {
+				log.Print("Full Music: next group route: request or selection changed")
 				return
 			}
 			if err := p.command(ctx, "играй везде", allowed); err != nil {
@@ -116,5 +131,8 @@ func (p fullPlayer) restoreNextRoute(ctx context.Context, path, previous string,
 		if !waitFor(ctx, 100*time.Millisecond) {
 			return
 		}
+	}
+	if ctx.Err() == nil {
+		log.Print("Full Music: next group route: no new selection before timeout")
 	}
 }

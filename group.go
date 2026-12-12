@@ -252,7 +252,7 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	var started time.Time
 	defer func() {
 		if !started.IsZero() && ctx.Err() == nil {
-			p.restoreNextRoute(ctx, groupLog, selected.id, started)
+			p.restoreNextRoute(ctx, groupLog, selected, started)
 		}
 	}()
 	defer func() {
