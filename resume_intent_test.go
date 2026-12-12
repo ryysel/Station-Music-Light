@@ -26,13 +26,32 @@ func TestClassifiedContinueBelongsToSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			v := classifiedContinue(path, stop, sel)
+			v := classifiedPlayerIntent(path, stop, sel, continueFrame)
 			if (v != 0) != tc.ok {
 				t.Fatal(v)
 			}
-			if classifiedContinue(path, sel, sel.Add(time.Second)) != 0 || classifiedContinue(path, stop, sel.Add(time.Minute)) != 0 {
+			if classifiedPlayerIntent(path, sel, sel.Add(time.Second), continueFrame) != 0 || classifiedPlayerIntent(path, stop, sel.Add(time.Minute), continueFrame) != 0 {
 				t.Fatal("outdated request")
 			}
 		})
+	}
+}
+
+func TestInputAppendedDuringPoll(t *testing.T) {
+	// A completed line is appended after the caller captures now and before f.Stat().
+	path := filepath.Join(t.TempDir(), "maind.log")
+	now := time.Now().Truncate(time.Millisecond)
+	line := "[1:2] [" + now.Add(time.Millisecond).Format("2006-01-02 15:04:05.000") + "] [sdk] [info] [directive_sequencer.cpp:767] routeDirective (id)alice_request.TEXT_INPUT via AliceCapability\n"
+	if e := os.WriteFile(path, []byte(line), 0600); e != nil {
+		t.Fatal(e)
+	}
+	l := new(playerInputLog)
+	l.read(path, now)
+	if !l.request.IsZero() {
+		t.Fatal("future command executed early")
+	}
+	l.read(path, now.Add(120*time.Millisecond))
+	if l.request.IsZero() {
+		t.Errorf("request appended 1ms into read lost on following poll, consumed %d bytes", l.active.offset)
 	}
 }

@@ -54,8 +54,19 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		case <-poll.C:
 		}
 		t := p.state()
-		if group != nil && group.use.TryLock() {
+		if group != nil {
+			// Never bypass an outstanding decision if an incoming offer
+			// briefly owns the group between the two selection checks.
+			if !group.use.TryLock() {
+				continue
+			}
 			handled, err := group.handleResume(ctx, p, t, groupLog, time.Now())
+			if group.resumePolicy.pending != nil {
+				// The native selection arrived before its classifier. Do not start
+				// a solo replacement or mark this track as already processed.
+				group.use.Unlock()
+				continue
+			}
 			if handled {
 				group.use.Unlock()
 				last, lastGroup = t.id, t.group
@@ -132,11 +143,15 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	if returning != nil {
 		t = returning.track
 	}
+	if returning == nil && t.group != "" && (group == nil || len(group.Members) < 2) {
+		// Group audio needs peers. Artwork remains independent of this worker.
+		return nil
+	}
 	matches := func(current musicTrack) bool {
 		if returning != nil && selected.quiet() {
 			return current.quiet()
 		}
-		return current.id == selected.id && current.group == selected.group
+		return current.state != "airplay" && current.id == selected.id && current.group == selected.group
 	}
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
@@ -202,8 +217,11 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 		}
 		return fmt.Errorf("audio unavailable")
 	}
+	// An open file and a parsed duration are not proof that the decoder
+	// and the catalog accepted this recording. Keep the bookmark on failure.
+	validated := false
 	defer func() {
-		if group != nil && group.bookmark.id == t.id && ctx.Err() == nil {
+		if validated && group != nil && group.bookmark.id == t.id && ctx.Err() == nil {
 			group.forgetRecording()
 			group.cached = f
 			group.cachedRecording = rec
@@ -249,6 +267,7 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 			}
 		}
 	}
+	validated = true
 	stopWatch()
 	<-watchDone
 	limit.Stop()
@@ -279,15 +298,8 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	requested := time.Now()
 	beforePause := func() bool { requested = time.Now(); return valid() && p.state().group == t.group }
 	if t.group != "" {
-		if group == nil || len(group.Members) == 0 {
-			return nil
-		}
 		group.cachedRecording = rec
 		return group.lead(ctx, p, t, d, f, observed, duration, beforePause)
-	}
-	var resumeAt int64
-	if group != nil {
-		resumeAt = group.bookmark.resumeIntent(t, p.art, observed)
 	}
 	var continuing *soloPlayback
 	defer func() {
@@ -299,6 +311,7 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	soloResult := p.takeOver(ctx, t, beforePause, func(session context.Context) error {
 		offset, source := handoffPosition(t.id, observed, requested)
 		if group != nil {
+			resumeAt := group.bookmark.resumeIntent(t, p.art, observed)
 			offset, source = group.bookmark.handoff(t, resumeAt, time.Now(), offset, source)
 			group.bookmark = groupBookmark{}
 		}

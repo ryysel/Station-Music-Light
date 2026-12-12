@@ -104,6 +104,7 @@ type groupMessage struct {
 	Cover              string
 	ClockSynced        bool
 	Time, Bytes        int64
+	SampleNS           int64 `json:",omitempty"` // leader clock when answering position
 	OffsetMS, NativeMS int64
 	QueueTrack         string `json:",omitempty"` // actual native stream being paused for a saved group
 	DurationMS         int64
@@ -269,7 +270,6 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 	if !ok() {
 		return nil
 	}
-	resumeAt := g.bookmark.resumeIntent(t, p.art, observed)
 	playGroup := func(session context.Context) error {
 		if returning != nil && !returning.current() {
 			return errMusicSuperseded
@@ -297,9 +297,11 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 		mark := g.bookmark
 		g.bookmark = groupBookmark{}
 		nativeOffset := pos
-		pos, source = mark.handoff(t, resumeAt, time.Now(), pos, source)
 		if returning != nil {
 			pos, source = returning.saved.mark.offset, "stopped replacement"
+		} else {
+			resumeAt := mark.resumeIntent(t, p.art, observed)
+			pos, source = mark.handoff(t, resumeAt, time.Now(), pos, source)
 		}
 		var joinAt time.Time
 		if origin := continuing.active(); origin != nil {
@@ -415,7 +417,6 @@ func (g *musicGroup) leadPaused(ctx context.Context, p fullPlayer, t musicTrack,
 				if e != nil || m.Bytes <= 0 {
 					if m.Op == "user-stop" {
 						p.art.stopAt.Store(time.Now().UnixNano())
-						p.art.resumeAt.Store(0)
 						p.interrupts.Add(1)
 					}
 					stop()

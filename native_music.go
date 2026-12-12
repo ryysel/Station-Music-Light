@@ -40,7 +40,7 @@ func getMediaCapabilities(ctx context.Context) mediaCapabilities {
 	if path == "" {
 		return mediaCapabilities{}
 	}
-	// This one-time discovery starts a cold executable. On a busy station a
+	// Each discovery attempt starts a cold executable. On a busy station a
 	// scheduling delay must not disable replacement for the entire invocation.
 	limited, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

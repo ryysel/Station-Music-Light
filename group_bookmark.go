@@ -26,6 +26,9 @@ func (b groupBookmark) position(t musicTrack, resumeAt int64, now time.Time) (ti
 	if b.promotion {
 		return b.offset, "solo replacement", age < 45*time.Second
 	}
+	if resumeAt == freshSelection {
+		return 0, "", false
+	}
 	resume := time.Unix(0, resumeAt)
 	explicit := resume.After(b.at) && !resume.After(now) && now.Sub(resume) < 45*time.Second
 	nearNative := t.offsetMS > 0 && (time.Duration(t.offsetMS)*time.Millisecond-b.native).Abs() < 1500*time.Millisecond
@@ -51,6 +54,7 @@ func (b groupBookmark) handoff(t musicTrack, resumeAt int64, now time.Time, pos 
 }
 
 func (g *musicGroup) forgetRecording() {
+	g.cachedDuration = 0
 	if g.cached != nil {
 		g.cached.Close()
 		g.cached = nil

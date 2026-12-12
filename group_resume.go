@@ -12,6 +12,7 @@ type resumeRequest struct {
 	at               time.Time
 	play, everywhere bool
 	scopedTrack      string // only for a typed redirect without a final phrase or a classifier decision
+	unresolved       bool   // input was logged, but classification has not arrived yet
 	spotter          bool   // local commands need not open an Alice request
 }
 
@@ -22,12 +23,19 @@ func (l *playerInputLog) latest(path string, art *nativeArtwork, now time.Time) 
 	req := resumeRequest{at: l.request, play: available && l.has(continueFrame)}
 	if available && len(l.intents) == 0 {
 		req.scopedTrack = l.scopedTrack
+		req.unresolved = !l.request.IsZero() && l.frame.IsZero() && l.scopedTrack == ""
 	}
-	if speech := art.lastSpeech.Load(); speech != nil && !speech.at.Before(l.request) {
+	// A final voice volume command has its own SDK request but no new
+	// selection. Only skip that one request, never a later title or text input.
+	if vol := time.Unix(0, art.volumeAt.Load()); available && l.voice && !vol.Before(l.request) && vol.Sub(l.request) < 8*time.Second {
+		req = l.previous
+	}
+	if speech := art.lastSpeech.Load(); speech != nil && !speech.at.Before(req.at) {
+		request := req.at
 		req = *speech
 		// Recognizer final and classifier frame can describe one utterance.
-		if !speech.spotter && !l.request.IsZero() && speech.at.Sub(l.request) < 8*time.Second {
-			req.at = l.request
+		if !speech.spotter && !request.IsZero() && speech.at.Sub(request) < 8*time.Second {
+			req.at = request
 		}
 	}
 	return req
@@ -39,7 +47,17 @@ type groupReturn struct {
 	local           bool // firmware kept a group on a plain, local resume
 	current         func() bool
 }
+
+// The SDK can publish the selected song before classifying its request.
+// Keep stock playback running; never block the poll loop or the group mutex.
+type pendingSelection struct {
+	request, since time.Time
+}
+
+const selectionGrace = 480 * time.Millisecond
+
 type groupResumePolicy struct {
+	pending              *pendingSelection
 	input                playerInputLog
 	pause                pausedRequest
 	previous             musicTrack
@@ -143,6 +161,8 @@ func (r *groupResumePolicy) choose(ctx context.Context, g *musicGroup, t musicTr
 // bookmarks, including when a new title is outside the replacement catalog.
 func (g *musicGroup) handleResume(ctx context.Context, p fullPlayer, t musicTrack, path string, now time.Time) (bool, error) {
 	r := &g.resumePolicy
+	pending := r.pending
+	r.pending = nil
 	if g.stopped.Load() == nil && r.source.followerID == "" {
 		return false, nil
 	}
@@ -154,7 +174,31 @@ func (g *musicGroup) handleResume(ctx context.Context, p fullPlayer, t musicTrac
 	r.pause.observe(r.input.request, now, idle)
 	req = r.pause.resolve(req, t)
 	fresh := t.id != "" && (t.id != r.previous.id || t.group != r.previous.group)
+	if pending != nil {
+		if fresh || t.id == "" || !req.at.Equal(pending.request) {
+			// Do not let a late frame claim a different selection, even if
+			// it was explicitly addressed to every room.
+			r.handled = pending.request
+			r.localChoice = pending.since
+			pending = nil
+		} else {
+			fresh = true
+		}
+	}
 	r.previous = t
+	if req.at.After(r.handled) && (p.art.stopAt.Load() >= req.at.UnixNano() || t.state == "airplay") {
+		r.handled = req.at
+	}
+	if fresh && req.unresolved && req.at.After(r.handled) && now.Sub(req.at) <= 5*time.Second {
+		if pending == nil {
+			pending = &pendingSelection{request: req.at, since: now}
+		}
+		if now.Sub(pending.since) < selectionGrace {
+			r.pending = pending
+			return false, nil
+		}
+		r.handled = req.at
+	}
 	// Some firmware leaves the former follower snapshot in place after stop.
 	// Treat it as idle only for our own last session and a verified idle output.
 	if req.play && req.at.After(r.handled) && t.followerID != "" && (t == g.previousStale || t == r.source) && groupQuiet() {
@@ -184,7 +228,7 @@ func (g *musicGroup) handleResume(ctx context.Context, p fullPlayer, t musicTrac
 	}
 	plan.current = func() bool {
 		latest := r.pause.resolve(r.input.latest(path, p.art, time.Now()), t)
-		return latest.play && latest.at.Equal(req.at) && p.art.stopAt.Load() < req.at.UnixNano()
+		return latest.play && latest.at.Equal(req.at) && latest.everywhere == req.everywhere && p.art.stopAt.Load() < req.at.UnixNano()
 	}
 	if plan.local {
 		allowed := func() bool {

@@ -70,17 +70,18 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 		if err == nil && !e.Initial && e.Final {
 			intent := playbackIntent(e.Transcript)
 			local := e.Source == "command"
-			if e.Transcript != "" {
-				art.lastSpeech.Store(&resumeRequest{at: time.Now(), play: intent == "play" || intent == "play-everywhere", everywhere: intent == "play-everywhere", spotter: local})
-			}
-			switch intent {
-			case "play", "play-everywhere":
-				art.resumeAt.Store(time.Now().UnixNano())
-			case "stop":
-				art.stopAt.Store(time.Now().UnixNano())
-				art.resumeAt.Store(0)
-			case "next", "previous", "restart":
-				art.resumeAt.Store(0)
+			if intent == "volume" {
+				if !local {
+					art.volumeAt.Store(time.Now().UnixNano())
+				}
+			} else if e.Transcript != "" {
+				at := time.Now()
+				play := intent == "play" || intent == "play-everywhere"
+				if intent == "stop" {
+					art.stopAt.Store(at.UnixNano())
+				}
+				// A new title supersedes the last play even when the song ID is unchanged.
+				art.lastSpeech.Store(&resumeRequest{at: at, play: play, everywhere: intent == "play-everywhere", spotter: local})
 			}
 			if intent != "" && art.replacement.Load() != nil {
 				log.Printf("Full Music: replacement control: action=%s local=%t", intent, local)
@@ -143,6 +144,34 @@ func (o output) frame(rgb [3]float64, s *spectrum, animated bool) []string {
 	}
 	return out
 }
+
+// Discovery must not block speech or the display, even on an audio-only
+// profile. The single discovery worker becomes the playback worker on success.
+func runMedia(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64, ready chan<- mediaCapabilities) {
+	if mediaTool() == "" {
+		log.Print("Full Music: light only (no Luna media interface)")
+		return
+	}
+	for delay := time.Second; ctx.Err() == nil; delay = min(30*time.Second, 2*delay) {
+		caps := getMediaCapabilities(ctx)
+		if caps.API == 1 {
+			ready <- caps
+			if caps.Decode && caps.Output && fullMusicEnabled() {
+				runFullMusic(ctx, art, interrupts, caps.PCM)
+			} else {
+				log.Print("Full Music: light only (replacement disabled or unsupported)")
+			}
+			return
+		}
+		if ctx.Err() == nil {
+			log.Printf("Full Music: light only; retrying media discovery in %v", delay)
+		}
+		if !waitFor(ctx, delay) {
+			return
+		}
+	}
+}
+
 func run(ctx context.Context, l luna) {
 	var art nativeArtwork
 	var workers sync.WaitGroup
@@ -152,11 +181,9 @@ func run(ctx context.Context, l luna) {
 	var interrupts atomic.Uint64
 	workers.Add(1)
 	go func() { defer workers.Done(); observeSpeech(ctx, l, &idleUntil, &interrupts, &art) }()
-	caps := getMediaCapabilities(ctx)
-	if caps.API == 1 && caps.Decode && caps.Output && fullMusicEnabled() {
-		workers.Add(1)
-		go func() { defer workers.Done(); runFullMusic(ctx, &art, &interrupts, caps.PCM) }()
-	}
+	ready := make(chan mediaCapabilities, 1)
+	workers.Add(1)
+	go func() { defer workers.Done(); runMedia(ctx, &art, &interrupts, ready) }()
 	lights, err := deviceOutput(ctx, l)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -166,15 +193,9 @@ func run(ctx context.Context, l luna) {
 		return
 	}
 	if lights.fb != nil {
-		art.nativeMusic.Store(caps.Native)
 		defer lights.fb.Close()
 	}
 	var palette *stationPalette
-	if lights.fb != nil && caps.Palette {
-		palette = &stationPalette{}
-		defer palette.close()
-	}
-
 	var mix playbackMix
 	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
 		mix, _ = parsePlaybackMix(string(conf))
@@ -196,6 +217,14 @@ func run(ctx context.Context, l luna) {
 		select {
 		case <-ctx.Done():
 			return
+		case caps := <-ready:
+			if lights.fb != nil {
+				art.nativeMusic.Store(caps.Native)
+				if caps.Palette {
+					palette = &stationPalette{}
+					defer palette.close()
+				}
+			}
 		case <-tick.C:
 			replacement := art.displayTrack()
 			if replacement == nil {

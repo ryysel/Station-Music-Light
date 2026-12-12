@@ -28,11 +28,13 @@ type playerInputLog struct {
 	request, frame, redirect time.Time
 	intents                  []string
 	textID, scopedTrack      string
+	voice                    bool
+	previous                 resumeRequest // one prior request for confirmed voice volume changes
 }
 
 func (l *playerInputLog) has(intent string) bool { return slices.Contains(l.intents, intent) }
 func (l *playerInputLog) read(path string, now time.Time) bool {
-	visit := func(line []byte) {
+	visit := func(line []byte) bool {
 		var m [][]byte
 		switch {
 		case bytes.Contains(line, []byte("] Parsed frames=[")):
@@ -43,11 +45,16 @@ func (l *playerInputLog) read(path string, now time.Time) bool {
 			m = roomRouteLine.FindSubmatch(line)
 		}
 		if m == nil {
-			return
+			return true
 		}
 		ts, e := time.ParseInLocation("2006-01-02 15:04:05.000", string(m[1]), now.Location())
+		// f.Stat can include a command written after this poll began. Retry
+		// that line next poll, without letting a bad future timestamp block input.
+		if e == nil && ts.After(now) && ts.Sub(now) <= 200*time.Millisecond {
+			return false
+		}
 		if e != nil || ts.Before(l.request) || ts.After(now) {
-			return
+			return true
 		}
 		if len(m) == 3 {
 			if !l.request.IsZero() && !ts.Before(l.frame) && ts.Sub(l.request) <= 5*time.Second {
@@ -57,7 +64,7 @@ func (l *playerInputLog) read(path string, now time.Time) bool {
 					l.intents = strings.Split(string(m[2]), ", ")
 				}
 			}
-			return
+			return true
 		}
 		switch string(m[2]) {
 		case "multiroom_capability":
@@ -75,8 +82,10 @@ func (l *playerInputLog) read(path string, now time.Time) bool {
 		default:
 			text := string(m[2]) == "alice_request.TEXT_INPUT"
 			if (text && string(m[3]) != "AliceCapability") || !ts.After(l.request) {
-				return
+				return true
 			}
+			l.previous = resumeRequest{at: l.request, play: l.has(continueFrame)}
+			l.voice = !text
 			l.request = ts
 			l.frame = time.Time{}
 			l.intents = nil
@@ -89,9 +98,10 @@ func (l *playerInputLog) read(path string, now time.Time) bool {
 				}
 			}
 		}
+		return true
 	}
-	l.rotated.read(path+".1", visit)
-	return l.active.read(path, visit)
+	l.rotated.readWhile(path+".1", visit)
+	return l.active.readWhile(path, visit)
 }
 
 // On a native text request the firmware may publish the meaning rather than
@@ -131,9 +141,6 @@ func redirectedTrack(data []byte) string {
 	return f.ID.Value
 }
 
-func classifiedContinue(path string, stopped, selected time.Time) int64 {
-	return classifiedPlayerIntent(path, stopped, selected, continueFrame)
-}
 func classifiedPlayerIntent(path string, stopped, selected time.Time, intent string) int64 {
 	var l playerInputLog
 	if l.read(path, selected) && l.request.After(stopped) && selected.Sub(l.request) <= 12*time.Second && l.has(intent) {
@@ -142,10 +149,28 @@ func classifiedPlayerIntent(path string, stopped, selected time.Time, intent str
 	return 0
 }
 
+// Distinguish an explicit new selection from missing evidence: only the
+// latter may fall back to a matching non-zero firmware pause position.
+const freshSelection int64 = -1
+
+// Resolve at handoff, not before download/pause. A later selection or
+// non-play transcript vetoes even a previously classified continue.
 func (b groupBookmark) resumeIntent(t musicTrack, art *nativeArtwork, selected time.Time) int64 {
-	speech := art.resumeAt.Load()
-	if b.id != t.id || b.promotion || t.offsetMS != 0 || (!b.transferred && !b.solo) || speech > b.at.UnixNano() {
-		return speech
+	if b.id == "" || b.id != t.id || b.promotion {
+		return 0
 	}
-	return classifiedContinue(groupLog, b.at, selected)
+	var input playerInputLog
+	req := input.latest(groupLog, art, time.Now())
+	if !req.at.After(b.at) || selected.Sub(req.at) > 12*time.Second {
+		return 0
+	}
+	at := req.at.UnixNano()
+	if !req.play || req.at.After(selected) || art.stopAt.Load() >= at {
+		return freshSelection
+	}
+	used := art.claimedResume.Load()
+	if at <= used || !art.claimedResume.CompareAndSwap(used, at) {
+		return freshSelection
+	}
+	return at
 }

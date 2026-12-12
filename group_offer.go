@@ -79,20 +79,35 @@ func (g *musicGroup) offerFor(ctx context.Context, t musicTrack, queueID string)
 }
 
 func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
+	for delay := 250 * time.Millisecond; ctx.Err() == nil; delay = min(10*time.Second, delay*2) {
+		err := g.serveOffers(ctx, p)
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("Full Music: group listener unavailable: %v; retrying in %v", err, delay)
+		if !waitFor(ctx, delay) {
+			return
+		}
+	}
+}
+
+func (g *musicGroup) serveOffers(parent context.Context, p fullPlayer) error {
 	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(g.Self), Port: 18763})
 	if err != nil {
-		return
+		return err
 	}
 	defer l.Close()
-	stop := context.AfterFunc(ctx, func() { l.Close() })
-	defer stop()
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	defer stop()
 	slots := make(chan struct{}, len(g.Members))
 	for {
 		raw, err := l.AcceptTCP()
 		if err != nil {
-			return
+			return err
 		}
 		host := raw.RemoteAddr().(*net.TCPAddr).IP.String()
 		if !g.peer(host) {
@@ -126,7 +141,7 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 				saved := g.stopped.Load()
 				if saved != nil && saved.mark.id == m.Track && saved.mark.session == m.Session && saved.revision == m.Revision {
 					b := saved.mark
-					_ = sendGroup(c, groupMessage{Op: "position", Track: b.id, Session: b.session, Time: b.at.UnixNano(), OffsetMS: b.offset.Milliseconds(), NativeMS: b.native.Milliseconds()})
+					_ = sendGroup(c, groupMessage{Op: "position", Track: b.id, Session: b.session, Time: b.at.UnixNano(), SampleNS: time.Now().UnixNano(), OffsetMS: b.offset.Milliseconds(), NativeMS: b.native.Milliseconds()})
 				} else {
 					_ = sendGroup(c, groupMessage{Op: "no-position"})
 				}
@@ -161,16 +176,23 @@ func (g *musicGroup) listen(ctx context.Context, p fullPlayer) {
 					stale = cur
 				}
 			}
-			cover := cur.cover
-			if m.Cover != "" && coverAddress(strings.TrimSuffix(m.Cover, "100x100")+"%%") == m.Cover {
-				cover = m.Cover
-			}
+			cover := offerCover(cur, m)
 			t := musicTrack{followerID: m.Track, group: m.Session, leader: host, cover: cover, state: "active"}
 			if err := g.receive(ctx, p, t, c, p.interrupts.Load(), groupQuiet, stale); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 				log.Printf("Full Music: reserved follower %s: %v", m.Track, err)
 			}
 		}()
 	}
+}
+
+func offerCover(cur musicTrack, m groupMessage) string {
+	if m.Cover != "" && coverAddress(strings.TrimSuffix(m.Cover, "100x100")+"%%") == m.Cover {
+		return m.Cover
+	}
+	if m.Track == cur.id || m.Track == cur.followerID {
+		return cur.cover
+	}
+	return ""
 }
 
 // A follower that becomes the next leader asks the previous leader for its
@@ -211,6 +233,7 @@ func (g *musicGroup) fetchPosition(ctx context.Context, prev musicTrack, id, rev
 	defer raw.Close()
 	deadline, _ := ctx.Deadline()
 	raw.SetDeadline(deadline)
+	sent := time.Now()
 	if sendGroup(raw, groupMessage{Op: "position", Track: id, Session: prev.group, Revision: revision}) != nil {
 		return groupBookmark{}, false
 	}
@@ -218,5 +241,15 @@ func (g *musicGroup) fetchPosition(ctx context.Context, prev musicTrack, id, rev
 	if err != nil || m.Track != id || m.Session != prev.group || m.Time <= 0 || m.OffsetMS <= 0 || m.OffsetMS >= 20*60*1000 || m.NativeMS < 0 || m.NativeMS >= 20*60*1000 {
 		return groupBookmark{}, false
 	}
-	return groupBookmark{id: id, transferred: true, session: prev.group, at: time.Unix(0, m.Time), offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
+	// Estimate the response time on our clock, excluding the TLS handshake.
+	// Legacy peers only supply the wall time of the stop.
+	at := time.Unix(0, m.Time)
+	if m.SampleNS != 0 {
+		if m.SampleNS < m.Time {
+			return groupBookmark{}, false
+		}
+		age := time.Duration(m.SampleNS - m.Time)
+		at = sent.Add(time.Since(sent)/2 - age)
+	}
+	return groupBookmark{id: id, transferred: true, session: prev.group, at: at, offset: time.Duration(m.OffsetMS) * time.Millisecond, native: time.Duration(m.NativeMS) * time.Millisecond}, true
 }

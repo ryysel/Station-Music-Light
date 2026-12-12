@@ -25,6 +25,12 @@ type logCursor struct {
 // Read only newly completed lines; when the file rolls over or shrinks, scan
 // a bounded tail. Event timestamps exclude history from previous songs.
 func (c *logCursor) read(path string, visit func([]byte)) bool {
+	return c.readWhile(path, func(line []byte) bool { visit(line); return true })
+}
+
+// A reader may stop before a newly appended line. Save only its offset,
+// never a copy of the firmware log or the request payload.
+func (c *logCursor) readWhile(path string, visit func([]byte) bool) bool {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return false
@@ -57,7 +63,10 @@ func (c *logCursor) read(path string, visit func([]byte)) bool {
 	for len(b) > 0 {
 		var line []byte
 		line, b, _ = bytes.Cut(b, []byte{'\n'})
-		visit(line)
+		if !visit(line) {
+			c.offset -= int64(len(line) + 1 + len(b))
+			break
+		}
 	}
 	return true
 }
@@ -175,7 +184,6 @@ func (p fullPlayer) watchTransport(watch, service context.Context, since time.Ti
 		}
 		if action == "stop" {
 			p.art.stopAt.Store(time.Now().UnixNano())
-			p.art.resumeAt.Store(0)
 			p.interrupts.Add(1)
 			log.Print("Full Music: replacement control: native player pause and queue clear")
 			return lastSubmission

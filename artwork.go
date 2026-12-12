@@ -202,7 +202,8 @@ type nativeArtwork struct {
 	promoteAt       atomic.Int64                  // fresh firmware request to change the playback route
 	stopAt          atomic.Int64                  // last explicit pause/stop (Unix nanoseconds)
 	lastSpeech      atomic.Pointer[resumeRequest] // final intent only; no transcript retained
-	resumeAt        atomic.Int64                  // most recent explicit play; invalidated by a new transport selection
+	volumeAt        atomic.Int64                  // final voice volume event, not a local transport command
+	claimedResume   atomic.Int64                  // last request used at a bookmark handoff (speech or log)
 	follower        followerPlayback              // accessed only by the artwork watcher
 	color           atomic.Pointer[[3]float64]
 	replacement     atomic.Pointer[musicTrack]

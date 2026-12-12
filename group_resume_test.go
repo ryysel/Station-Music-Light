@@ -124,10 +124,11 @@ func TestGroupResumeFinalSpeech(t *testing.T) {
 	}))
 	defer api.Close()
 	art := new(nativeArtwork)
+	idle := new(atomic.Int64)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		observeSpeech(ctx, luna{api.URL, "test", api.Client()}, new(atomic.Int64), new(atomic.Uint64), art)
+		observeSpeech(ctx, luna{api.URL, "test", api.Client()}, idle, new(atomic.Uint64), art)
 	}()
 	defer func() { cancel(); <-done }()
 	frames <- map[string]any{"transcript": "продолжи везде", "final": true, "initial_snapshot": true}
@@ -144,8 +145,56 @@ func TestGroupResumeFinalSpeech(t *testing.T) {
 		t.Fatal("missing speech decision")
 	}
 	wait(true, true)
+	mark := groupBookmark{id: "42", solo: true, at: time.Now().Add(-30 * time.Second), offset: 82 * time.Second, native: 23 * time.Second}
+	track := musicTrack{state: "active", id: mark.id}
+	selected := time.Now()
 	frames <- map[string]any{"transcript": "включи другую песню", "final": true}
 	wait(false, false)
+	for _, when := range []time.Time{selected, time.Now()} {
+		got, why := mark.handoff(track, mark.resumeIntent(track, art, when), time.Now(), 2*time.Second, "estimated")
+		if got != 0 {
+			t.Fatalf("fresh title sought %s (%s)", got, why)
+		}
+	}
+	track.offsetMS = mark.native.Milliseconds()
+	if _, _, ok := mark.position(track, mark.resumeIntent(track, art, time.Now()), time.Now()); ok {
+		t.Fatal("explicit title lost to stale native position")
+	}
+	frames <- map[string]any{"transcript": "продолжи", "final": true}
+	wait(true, false)
+	play := art.lastSpeech.Load()
+	// A non-spotter volume command also opens a VOICE_INPUT. It must not
+	// erase the transport decision or manufacture a new continue timestamp.
+	time.Sleep(2 * time.Millisecond)
+	path := filepath.Join(t.TempDir(), "maind.log")
+	row := func(at time.Time) string {
+		return "[1:2] [" + at.Format("2006-01-02 15:04:05.000") + "] [sdk] [info] [directive_sequencer.cpp:767] routeDirective (x)listen.VOICE_INPUT via AliceCapability\n"
+	}
+	log := row(play.at) + row(time.Now())
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	frames <- map[string]any{"transcript": "тише", "phase": "idle", "final": true}
+	for idle.Load() == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	var input playerInputLog
+	if req := input.latest(path, art, time.Now()); !req.play || !req.at.Equal(play.at.Truncate(time.Millisecond)) {
+		t.Fatal("volume replaced the play request", req)
+	}
+	if err := os.WriteFile(path, []byte(log+row(time.Unix(0, art.volumeAt.Load()).Add(2*time.Millisecond))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if input.latest(path, art, time.Now().Add(5*time.Millisecond)).play {
+		t.Fatal("a later request inherited continue")
+	}
+	track.offsetMS = 0
+	if ctx.Err() != nil || mark.resumeIntent(track, art, time.Now()) <= 0 {
+		t.Fatal("volume discarded the continue")
+	}
+	if mark.resumeIntent(track, art, time.Now()) > 0 {
+		t.Fatal("reused a consumed continue")
+	}
 }
 
 // The device attaches its request ID to the redirect, but reports its own
@@ -217,6 +266,75 @@ func TestPausedEverywhereRedirect(t *testing.T) {
 				}
 			} else if ret != nil && !ret.local {
 				t.Fatalf("stole native route: %+v", ret)
+			}
+		})
+	}
+}
+
+func TestSelectionBeforeClassification(t *testing.T) {
+	for _, scenario := range []string{"early frame", "late frame", "title first", "title late", "stop", "AirPlay", "new ID", "new request", "timeout"} {
+		t.Run(scenario, func(t *testing.T) {
+			at := time.Now().Truncate(time.Millisecond).Add(-time.Second)
+			row := func(ms int, msg string) string {
+				return "[1:2] [" + at.Add(time.Duration(ms)*time.Millisecond).Format("2006-01-02 15:04:05.000") + "] " + msg + "\n"
+			}
+			const event = "[sdk] [info] [directive_sequencer.cpp:767] routeDirective (x)alice_request.TEXT_INPUT via AliceCapability"
+			input := row(0, event)
+			intent := continueFrame
+			if strings.HasPrefix(scenario, "title") {
+				intent = ""
+			}
+			frame := row(170, "[info] [fast_command_classifier.cpp:26] Parsed frames=["+intent+"]")
+			path := filepath.Join(t.TempDir(), "maind.log")
+			sel := musicTrack{state: "active", id: "148345"}
+			p := fullPlayer{state: func() musicTrack { return sel }, art: new(nativeArtwork), interrupts: new(atomic.Uint64)}
+			// Fail the catalog request after (and only after) deciding to return.
+			g := musicGroup{client: &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) { return response(503, ""), nil })}, store: new(indexStore)}
+			g.stopped.Store(&stoppedRecording{mark: groupBookmark{session: sessionFingerprint("prior"), id: "25319594", at: at.Add(-time.Minute), offset: 16 * time.Second}})
+			poll := func(text string, ms int) bool {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+				handled, err := g.handleResume(context.Background(), p, sel, path, at.Add(time.Duration(ms)*time.Millisecond))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return handled
+			}
+			if scenario != "early frame" && scenario != "title first" {
+				if poll(input, 120) || g.resumePolicy.pending == nil || !g.resumePolicy.localChoice.IsZero() {
+					t.Fatal("premature decision")
+				}
+			}
+			switch scenario {
+			case "stop":
+				p.art.stopAt.Store(at.Add(150 * time.Millisecond).UnixNano())
+			case "AirPlay":
+				sel = musicTrack{state: "airplay"}
+			case "new ID":
+				sel.id = "43"
+			case "new request":
+				frame += row(200, event)
+			case "timeout":
+				if poll(input, 720) || g.resumePolicy.pending != nil || g.resumePolicy.localChoice.IsZero() {
+					t.Fatal("unbounded wait for classifier")
+				}
+				frame = row(770, "[info] [fast_command_classifier.cpp:26] Parsed frames=["+intent+"]")
+			}
+			want := scenario == "early frame" || scenario == "late frame"
+			ms := 240
+			if scenario == "timeout" {
+				ms = 840
+			}
+			if poll(input+frame, ms) != want || g.resumePolicy.pending != nil || g.stopped.Load() == nil {
+				t.Fatal("wrong queue or lost bookmark")
+			}
+			if strings.HasPrefix(scenario, "title") && g.resumePolicy.localChoice.IsZero() {
+				t.Fatal("local title ignored")
+			}
+			if poll(input+frame, ms+120) {
+				t.Fatal("repeated decision")
 			}
 		})
 	}

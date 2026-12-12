@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"os"
 	"os/exec"
 	"time"
 )
@@ -12,7 +12,8 @@ import (
 // the firmware preset and releases it on EOF, including when this process dies.
 type stationPalette struct {
 	cmd       *exec.Cmd
-	in        io.WriteCloser
+	in, out   *os.File
+	cancel    context.CancelFunc
 	decoder   *json.Decoder
 	desired   *[3]float64
 	active    bool
@@ -21,7 +22,9 @@ type stationPalette struct {
 
 func (p *stationPalette) close() {
 	if p.cmd != nil {
-		p.in.Close()
+		// Request a graceful EOF first; CommandContext enforces WaitDelay
+		// even if the helper no longer reads its input.
+		p.cancel()
 		_ = p.cmd.Wait()
 		p.cmd = nil
 	}
@@ -38,23 +41,39 @@ func (p *stationPalette) update(ctx context.Context, rgb *[3]float64) error {
 		if rgb == nil {
 			return nil
 		}
-		cmd := exec.CommandContext(ctx, mediaTool(), "palette")
+		session, cancel := context.WithCancel(ctx)
+		cmd := exec.CommandContext(session, mediaTool(), "palette")
 		in, e := cmd.StdinPipe()
 		if e != nil {
+			cancel()
 			return e
 		}
 		out, e := cmd.StdoutPipe()
 		if e != nil {
 			in.Close()
+			cancel()
 			return e
 		}
 		cmd.Cancel = in.Close
-		cmd.WaitDelay = 2 * time.Second
+		cmd.WaitDelay = 250 * time.Millisecond
 		if e = cmd.Start(); e != nil {
 			in.Close()
+			cancel()
 			return e
 		}
-		p.cmd, p.in, p.decoder = cmd, in, json.NewDecoder(out)
+		p.cmd, p.cancel = cmd, cancel
+		p.in, p.out = in.(*os.File), out.(*os.File)
+		p.decoder = json.NewDecoder(out)
+	}
+	// Deadlines cover both a blocked write and a missing/partial JSON reply.
+	deadline := time.Now().Add(300 * time.Millisecond)
+	if e := p.in.SetWriteDeadline(deadline); e != nil {
+		p.close()
+		return e
+	}
+	if e := p.out.SetReadDeadline(deadline); e != nil {
+		p.close()
+		return e
 	}
 	if e := json.NewEncoder(p.in).Encode(rgb); e != nil {
 		p.close()
