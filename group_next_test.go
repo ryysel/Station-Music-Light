@@ -80,3 +80,84 @@ func TestContinuingNativeUsesConfirmedPlayingTime(t *testing.T) {
 		t.Fatal("ended stream retained for group")
 	}
 }
+
+func TestNextWithSuppressedNativeBroadcast(t *testing.T) {
+	const reuse = "Use last multiroom token for directive audio_play: old"
+	const suppressed = "MultiroomBroadcast processing temporarily suppressed"
+	for _, tc := range []struct {
+		name, change string
+		want         bool
+	}{
+		{"suppressed", "", true}, {"rotated", "rotate", true}, {"token only", "no suppression", false}, {"other token", "unrelated", false}, {"native master", "master", false}, {"late unrelated suppression", "late", false}, {"no audio directive", "missing", false}, {"new route before send", "rerouted", false}, {"new input before send", "superseded", false}, {"not an SDK event", "wrong origin", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "maind.log")
+			now := time.Now().Truncate(time.Millisecond)
+			line := func(ms int, msg string) string {
+				return "[20232:20265] [" + now.Add(time.Duration(ms)*time.Millisecond).Format("2006-01-02 15:04:05.000") + "] " + msg + "\n"
+			}
+			const sdk = "[sdk] [info] [directive_sequencer.cpp:767] routeDirective (id)"
+			const pre = "[multiroom] [info] [multiroom_preprocessor.cpp:274] "
+			const cap = "[multiroom] [info] [multiroom_capability.cpp:769] "
+			const input = sdk + "alice_request.TEXT_INPUT via AliceCapability"
+			first := line(-3000, input) + line(-2979, "[info] [fast_command_classifier.cpp:26] Parsed frames=[personal_assistant.scenarios.player.next_track, personal_assistant.scenarios.quasar.go_forward]")
+			token := reuse
+			if tc.change == "unrelated" {
+				token += "2"
+			}
+			first += line(-2071, pre+token)
+			last := ""
+			if tc.change != "missing" {
+				last += line(-2023, sdk+"audio_play via AudioPlayerCapability")
+			}
+			switch tc.change {
+			case "late":
+				last += line(-600, cap+suppressed)
+			case "wrong origin":
+				last += line(-2000, pre+suppressed)
+			case "no suppression":
+			default:
+				last += line(-2000, cap+suppressed)
+			}
+			master := line(-400, cap+"Mode change to MASTER, multiroomSessionId=fixture")
+			if tc.change == "master" {
+				last += master
+			}
+			write := func(name, content string) {
+				if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.change == "rotate" {
+				write(path+".1", first)
+				first = ""
+			}
+			write(path, first+last)
+			prev := musicTrack{state: "active", id: "50400505", group: sessionFingerprint("old")}
+			cur := musicTrack{state: "active", id: "104102778", group: prev.group}
+			sent := 0
+			p := fullPlayer{art: &nativeArtwork{}, state: func() musicTrack { return cur }}
+			p.command = func(ctx context.Context, text string, allowed func() bool) error {
+				if text != "играй везде" {
+					t.Fatal(text)
+				}
+				if tc.change == "rerouted" {
+					write(path, first+last+master)
+				}
+				if tc.change == "superseded" {
+					write(path, first+last+line(-200, input))
+				}
+				if !allowed() {
+					return context.Canceled
+				}
+				sent++
+				cur.group = sessionFingerprint("new")
+				return nil
+			}
+			p.restoreNextRoute(context.Background(), path, prev, now.Add(-15*time.Second))
+			if (sent == 1) != tc.want || sent > 1 {
+				t.Fatalf("route commands: %d; want restoration: %t", sent, tc.want)
+			}
+		})
+	}
+}
