@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -61,6 +62,11 @@ func downloadRecording(ctx context.Context, c *http.Client, rec recording) (*os.
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if converted, err := convertFragmentedRecording(f); err != nil {
+		log.Printf("Full Music: fragmented MP4 conversion failed: %v", err)
+	} else if converted {
+		log.Printf("Full Music: fragmented MP4 recording converted to ADTS AAC")
 	}
 	return f, nil
 }
