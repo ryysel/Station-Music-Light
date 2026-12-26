@@ -112,5 +112,9 @@ func recordingDuration(f *os.File) (time.Duration, error) {
 		return 0, errUnsupported
 	}
 	defer unix.Munmap(data)
-	return mp3Duration(data)
+	duration, err := mp3Duration(data)
+	if !errors.Is(err, errUnsupported) {
+		return duration, err
+	}
+	return adtsDuration(data)
 }

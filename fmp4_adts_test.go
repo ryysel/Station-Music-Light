@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func testBox(typ string, payload ...[]byte) []byte {
@@ -137,6 +139,30 @@ func TestParseAudioSpecificConfig(t *testing.T) {
 	}
 	if _, err := parseAudioSpecificConfig([]byte{0x00}); err == nil {
 		t.Fatal("expected error for AOT 0")
+	}
+}
+
+func TestADTSDuration(t *testing.T) {
+	cfg := aacADTSConfig{profile: 1, freqIndex: 4, channels: 2}
+	var buf bytes.Buffer
+	const frames = 12
+	for i := 0; i < frames; i++ {
+		frame, err := adtsFrame(cfg, []byte{1, 2, 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(frame)
+	}
+	got, err := adtsDuration(buf.Bytes())
+	if err != nil {
+		t.Fatalf("adtsDuration: %v", err)
+	}
+	want := time.Duration(frames*1024) * time.Second / 44100
+	if got != want {
+		t.Fatalf("adtsDuration = %v, want %v", got, want)
+	}
+	if _, err := adtsDuration([]byte("ID3\x04\x00\x00\x00\x00\x00\x00payload")); !errors.Is(err, errUnsupported) {
+		t.Fatalf("plain MP3 should be unsupported, got %v", err)
 	}
 }
 

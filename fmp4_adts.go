@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // Some audio stores publish replacement recordings as fragmented MP4 (fMP4)
@@ -390,6 +391,59 @@ func adtsFrame(cfg aacADTSConfig, payload []byte) ([]byte, error) {
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
 	return frame, nil
+}
+
+var adtsSampleRates = [...]int{96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350}
+
+// adtsDuration walks ADTS frame headers to compute the exact duration without
+// decoding the recording. The station takes tens of seconds to decode a
+// multi-minute AAC recording through luna decode, so a converted replacement
+// must be measured from its headers just like MP3.
+func adtsDuration(data []byte) (time.Duration, error) {
+	var samples int64
+	var rate int
+	frames := 0
+	for off := 0; off < len(data); {
+		if len(data)-off < 7 {
+			return 0, fmt.Errorf("truncated ADTS frame")
+		}
+		h := data[off:]
+		if h[0] != 0xff || h[1]&0xf6 != 0xf0 {
+			if frames == 0 {
+				return 0, errUnsupported
+			}
+			return 0, fmt.Errorf("invalid ADTS syncword")
+		}
+		profile := int(h[2] >> 6)
+		freqIndex := int(h[2] >> 2 & 0x0f)
+		if profile != 1 || freqIndex > 12 { // fixed 1024 samples/frame up to AAC-LC only
+			return 0, errUnsupported
+		}
+		hz := adtsSampleRates[freqIndex]
+		if rate != 0 && hz != rate {
+			return 0, errUnsupported
+		}
+		rate = hz
+		blocks := int(h[6]&0x03) + 1
+		frameLen := int(h[3]&0x03)<<11 | int(h[4])<<3 | int(h[5])>>5
+		headerLen := 7
+		if h[1]&0x01 == 0 { // protection_absent == 0: 2-byte CRC follows the header
+			headerLen = 9
+		}
+		if frameLen < headerLen || frameLen > len(data)-off {
+			if frames == 0 {
+				return 0, errUnsupported
+			}
+			return 0, fmt.Errorf("invalid ADTS frame length")
+		}
+		samples += int64(1024 * blocks)
+		frames++
+		off += frameLen
+	}
+	if frames == 0 {
+		return 0, errUnsupported
+	}
+	return time.Duration(samples) * time.Second / time.Duration(rate), nil
 }
 
 // copyRange streams n bytes at off from src into dst using buf, keeping the
