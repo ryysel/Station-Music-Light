@@ -69,6 +69,11 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interru
 			Transcript string `json:"transcript"`
 		}
 		err := l.post(ctx, "/speech/next", struct{}{}, &e)
+		if err == nil {
+			duckActive.Store(e.Phase != "" && e.Phase != "idle" && e.Phase != "unknown")
+		} else {
+			duckActive.Store(false)
+		}
 		if err == nil && !e.Initial && e.Final {
 			intent := playbackIntent(e.Transcript)
 			local := e.Source == "command"

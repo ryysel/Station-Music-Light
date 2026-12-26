@@ -286,38 +286,34 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	var d *pcmDecoder
 	// The same open file already passed the length and decoder checks. Reserve
 	// the group and pause the wrong stock stream before restarting its decoder.
-	// For a solo recording whose duration is known from its header, the decoder
-	// is opened only after the native pause: starting luna decode and the q cli
-	// maind instance together overloads the station, causing audio dropouts and
-	// q cli connection timeouts.
+	// The decoder is warmed up before the pause (at low priority) so the switch
+	// does not leave a silence gap while luna decode starts.
 	if duration == 0 || t.group == "" {
 		duration, err = recordingDuration(f)
 		slow := errors.Is(err, errUnsupported)
 		if err != nil && !slow {
 			return err
 		}
-		if slow || t.group != "" {
+		d, err = openRecording(lifetime, f)
+		if err != nil {
+			// Superseding a selection can kill the decoder before its first
+			// PCM block. The resulting pipe EOF is not a corrupt recording.
+			if lifetime.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("cannot decode replacement: %w", err)
+		}
+		defer d.close()
+		if slow {
+			duration, err = d.duration()
+			if err != nil {
+				return err
+			}
 			d, err = openRecording(lifetime, f)
 			if err != nil {
-				// Superseding a selection can kill the decoder before its first
-				// PCM block. The resulting pipe EOF is not a corrupt recording.
-				if lifetime.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("cannot decode replacement: %w", err)
+				return err
 			}
 			defer d.close()
-			if slow {
-				duration, err = d.duration()
-				if err != nil {
-					return err
-				}
-				d, err = openRecording(lifetime, f)
-				if err != nil {
-					return err
-				}
-				defer d.close()
-			}
 		}
 		if duration < time.Second || duration > 20*time.Minute {
 			return fmt.Errorf("unsupported recording length")

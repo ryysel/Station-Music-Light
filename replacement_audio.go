@@ -102,6 +102,9 @@ func startDecoder(ctx context.Context, file *os.File) (*pcmDecoder, error) {
 		rd.Close()
 		return nil, err
 	}
+	// Let the native player and the q cli pause client keep priority while the
+	// replacement decoder warms up on the station's small CPU.
+	_ = syscall.Setpriority(syscall.PRIO_PROCESS, cmd.Process.Pid, 10)
 	return &pcmDecoder{cmd: cmd, pipe: rd, pcm: io.LimitReader(rd, maxDecoded+1)}, nil
 }
 func (d *pcmDecoder) close() {
@@ -151,7 +154,7 @@ func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (
 	}
 	var count pcmCount
 	player := exec.CommandContext(ctx, mediaTool(), "pcm-now")
-	player.Stdin = io.TeeReader(d.pcm, &count)
+	player.Stdin = newPCMDuckReader(io.TeeReader(d.pcm, &count))
 	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
 	// bounded kill fallback for an unresponsive player.
 	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }
