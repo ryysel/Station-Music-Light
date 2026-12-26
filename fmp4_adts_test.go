@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -150,14 +151,15 @@ func TestConvertFragmentedRecording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	converted, err := convertFragmentedRecording(f)
+	out, converted, err := convertFragmentedRecording(f)
 	if err != nil || !converted {
 		t.Fatalf("convertFragmentedRecording: converted=%v err=%v", converted, err)
 	}
-	if _, err := f.Seek(0, 0); err != nil {
+	if _, err := out.Seek(0, 0); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(path)
+	got, err := io.ReadAll(out)
+	out.Close()
 	f.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -175,8 +177,8 @@ func TestConvertFragmentedRecording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	converted, err = convertFragmentedRecording(mf)
-	if err != nil || converted {
+	out, converted, err = convertFragmentedRecording(mf)
+	if err != nil || converted || out != mf {
 		t.Fatalf("plain file: converted=%v err=%v", converted, err)
 	}
 	mf.Close()

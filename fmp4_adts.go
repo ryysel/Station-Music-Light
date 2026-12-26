@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -12,11 +13,19 @@ import (
 // Some audio stores publish replacement recordings as fragmented MP4 (fMP4)
 // with AAC audio (issue #3). The GStreamer build in station firmware fails to
 // decode them with "no decoder produced PCM", while the same AAC access units
-// wrapped in ADTS decode fine. Convert such recordings in place before they
-// reach Luna's decoder. Everything else is left untouched.
+// wrapped in ADTS decode fine. Convert such recordings to an ADTS temp file
+// before they reach Luna's decoder. Everything else is left untouched.
+//
+// Station memory is limited (Yandex Mini 2 has 244 MB total, and playback
+// already uses most of it), so conversion must stream: only moov/moof metadata
+// is read into memory, while sample payloads are copied in small chunks into a
+// new temp file. Keeping both the whole input and output in the plugin heap
+// triggers the OOM killer on the station.
+
+const maxMetadataBox = 1 << 20
 
 type mp4Box struct {
-	start int // offset of the box header in the file
+	start int // offset of the box header in the data
 	size  int // total box size, including the header
 	hdr   int // header size: 8, or 16 for large-size boxes
 	typ   string
@@ -69,6 +78,63 @@ func findBox(boxes []mp4Box, typ string) *mp4Box {
 		}
 	}
 	return nil
+}
+
+func readBoxAt(r io.ReaderAt, off, end int64) (mp4Box, error) {
+	if end-off < 8 {
+		return mp4Box{}, fmt.Errorf("truncated box header at %d", off)
+	}
+	var head [16]byte
+	if _, err := r.ReadAt(head[:8], off); err != nil {
+		return mp4Box{}, err
+	}
+	size32 := binary.BigEndian.Uint32(head[:4])
+	typ := string(head[4:8])
+	hdr := int64(8)
+	size := int64(size32)
+	if size32 == 1 {
+		if end-off < 16 {
+			return mp4Box{}, fmt.Errorf("truncated large box header at %d", off)
+		}
+		if _, err := r.ReadAt(head[8:16], off+8); err != nil {
+			return mp4Box{}, err
+		}
+		size = int64(binary.BigEndian.Uint64(head[8:16]))
+		hdr = 16
+	} else if size32 == 0 {
+		size = end - off
+	}
+	if size < hdr || size > end-off {
+		return mp4Box{}, fmt.Errorf("invalid size %d for box %q at %d", size, typ, off)
+	}
+	return mp4Box{start: int(off), size: int(size), hdr: int(hdr), typ: typ}, nil
+}
+
+func scanFileBoxes(r io.ReaderAt, size int64) ([]mp4Box, error) {
+	var boxes []mp4Box
+	for off := int64(0); off < size; {
+		b, err := readBoxAt(r, off, size)
+		if err != nil {
+			return nil, err
+		}
+		boxes = append(boxes, b)
+		off += int64(b.size)
+	}
+	return boxes, nil
+}
+
+// readBoxBytes loads a metadata box (moov/moof) into memory. Metadata boxes
+// are tiny compared to the media payload; refuse unreasonably large ones
+// instead of risking the station's memory.
+func readBoxBytes(r io.ReaderAt, b mp4Box) ([]byte, error) {
+	if b.size > maxMetadataBox {
+		return nil, fmt.Errorf("metadata box %q is too large: %d bytes", b.typ, b.size)
+	}
+	buf := make([]byte, b.size)
+	if _, err := io.ReadFull(io.NewSectionReader(r, int64(b.start), int64(b.size)), buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 func trackIDFromTkhd(body []byte) (uint32, bool) {
@@ -253,7 +319,7 @@ func (b *bitReader) bits(n int) (int, error) {
 		if bytePos >= len(b.data) {
 			return 0, io.ErrUnexpectedEOF
 		}
-		bit := (b.data[bytePos] >> uint(7-b.pos&7)) & 1
+		bit := (b.data[bytePos] >> uint(7-(b.pos&7))) & 1
 		v = v<<1 | int(bit)
 		b.pos++
 	}
@@ -299,12 +365,12 @@ func parseAudioSpecificConfig(asc []byte) (aacADTSConfig, error) {
 	return aacADTSConfig{profile: aot - 1, freqIndex: freqIndex, channels: channels}, nil
 }
 
-func adtsFrame(cfg aacADTSConfig, payload []byte) ([]byte, error) {
-	length := 7 + len(payload)
+func adtsHeader(cfg aacADTSConfig, payloadLen int) ([7]byte, error) {
+	length := 7 + payloadLen
 	if length > 0x1fff {
-		return nil, fmt.Errorf("AAC frame too large for ADTS: %d bytes", length)
+		return [7]byte{}, fmt.Errorf("AAC frame too large for ADTS: %d bytes", length)
 	}
-	header := [7]byte{
+	return [7]byte{
 		0xff,
 		0xf1, // MPEG-4, layer 0, no CRC
 		byte(cfg.profile<<6 | cfg.freqIndex<<2 | (cfg.channels>>2)&1),
@@ -312,24 +378,58 @@ func adtsFrame(cfg aacADTSConfig, payload []byte) ([]byte, error) {
 		byte(length >> 3),
 		byte((length&7)<<5 | 0x1f),
 		0xfc,
+	}, nil
+}
+
+func adtsFrame(cfg aacADTSConfig, payload []byte) ([]byte, error) {
+	header, err := adtsHeader(cfg, len(payload))
+	if err != nil {
+		return nil, err
 	}
-	frame := make([]byte, 0, length)
+	frame := make([]byte, 0, 7+len(payload))
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
 	return frame, nil
 }
 
-// fragmentedMP4ToADTS converts the AAC access units of a fragmented MP4 into
-// an ADTS elementary stream. converted is false when data is not fragmented
-// MP4 at all, so regular MP3 and non-fragmented MP4 recordings keep their
-// existing path untouched.
-func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
-	if len(data) < 8 || (string(data[4:8]) != "ftyp" && string(data[4:8]) != "styp") {
-		return nil, false, nil
+// copyRange streams n bytes at off from src into dst using buf, keeping the
+// peak memory at buf's size instead of materializing the sample payload.
+func copyRange(dst io.Writer, src io.ReaderAt, off, n int64, buf []byte) error {
+	sr := io.NewSectionReader(src, off, n)
+	for {
+		nr, rerr := sr.Read(buf)
+		if nr > 0 {
+			if _, werr := dst.Write(buf[:nr]); werr != nil {
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
 	}
-	top, err := listBoxes(data, 0, len(data))
+}
+
+// convertFragmentedMP4 streams the AAC access units of a fragmented MP4 into
+// an ADTS elementary stream written to dst. converted is false when src is
+// not fragmented MP4 at all, so regular MP3 and non-fragmented MP4 recordings
+// keep their existing path untouched.
+func convertFragmentedMP4(src io.ReaderAt, size int64, dst io.Writer) (converted bool, err error) {
+	if size < 8 {
+		return false, nil
+	}
+	var head [8]byte
+	if _, err := src.ReadAt(head[:], 0); err != nil {
+		return false, err
+	}
+	if string(head[4:8]) != "ftyp" && string(head[4:8]) != "styp" {
+		return false, nil
+	}
+	top, err := scanFileBoxes(src, size)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	moov := findBox(top, "moov")
 	hasMoof := false
@@ -340,46 +440,54 @@ func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
 		}
 	}
 	if !hasMoof {
-		return nil, false, nil
+		return false, nil
 	}
 	if moov == nil {
-		return nil, false, errors.New("fragmented MP4 has no moov box")
+		return false, errors.New("fragmented MP4 has no moov box")
 	}
-	trackID, asc, err := audioConfigFromMoov(data, *moov)
+	moovData, err := readBoxBytes(src, *moov)
 	if err != nil {
-		return nil, false, err
+		return false, err
+	}
+	trackID, asc, err := audioConfigFromMoov(moovData, mp4Box{start: 0, size: len(moovData), hdr: moov.hdr, typ: "moov"})
+	if err != nil {
+		return false, err
 	}
 	cfg, err := parseAudioSpecificConfig(asc)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 
-	var buf bytes.Buffer
-	buf.Grow(len(data) + 8192)
+	buf := make([]byte, 32<<10)
 	samples := 0
-	for _, mb := range top {
-		if mb.typ != "moof" {
+	for _, fb := range top {
+		if fb.typ != "moof" {
 			continue
 		}
-		children, err := boxChildren(data, mb)
+		moofData, err := readBoxBytes(src, fb)
 		if err != nil {
-			return nil, false, err
+			return false, err
+		}
+		mb := mp4Box{start: 0, size: len(moofData), hdr: fb.hdr, typ: "moof"}
+		children, err := boxChildren(moofData, mb)
+		if err != nil {
+			return false, err
 		}
 		for _, traf := range children {
 			if traf.typ != "traf" {
 				continue
 			}
-			tc, err := boxChildren(data, traf)
+			tc, err := boxChildren(moofData, traf)
 			if err != nil {
-				return nil, false, err
+				return false, err
 			}
 			tfhd := findBox(tc, "tfhd")
 			if tfhd == nil {
 				continue
 			}
-			body := data[tfhd.bodyStart():tfhd.end()]
+			body := moofData[tfhd.bodyStart():tfhd.end()]
 			if len(body) < 8 {
-				return nil, false, errors.New("short tfhd box")
+				return false, errors.New("short tfhd box")
 			}
 			flags := binary.BigEndian.Uint32(body[:4]) & 0xffffff
 			track := binary.BigEndian.Uint32(body[4:8])
@@ -387,12 +495,12 @@ func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
 				continue
 			}
 			pos := 8
-			base := mb.start // default-base-is-moof (0x020000) or fallback
+			var base int64 // relative to the enclosing moof
 			if flags&0x000001 != 0 {
 				if len(body) < pos+8 {
-					return nil, false, errors.New("short tfhd base offset")
+					return false, errors.New("short tfhd base offset")
 				}
-				base = int(binary.BigEndian.Uint64(body[pos:]))
+				base = int64(binary.BigEndian.Uint64(body[pos:])) - int64(fb.start)
 				pos += 8
 			}
 			if flags&0x000002 != 0 {
@@ -404,7 +512,7 @@ func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
 			var defaultSize uint32
 			if flags&0x000010 != 0 {
 				if len(body) < pos+4 {
-					return nil, false, errors.New("short tfhd default size")
+					return false, errors.New("short tfhd default size")
 				}
 				defaultSize = binary.BigEndian.Uint32(body[pos:])
 				pos += 4
@@ -412,25 +520,28 @@ func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
 			if flags&0x000020 != 0 {
 				pos += 4
 			}
+			if pos > len(body) {
+				return false, errors.New("short tfhd box")
+			}
 
-			cursor := 0
+			cursor := int64(0)
 			cursorSet := false
 			for _, trun := range tc {
 				if trun.typ != "trun" {
 					continue
 				}
-				tb := data[trun.bodyStart():trun.end()]
+				tb := moofData[trun.bodyStart():trun.end()]
 				if len(tb) < 8 {
-					return nil, false, errors.New("short trun box")
+					return false, errors.New("short trun box")
 				}
 				tflags := binary.BigEndian.Uint32(tb[:4]) & 0xffffff
 				count := binary.BigEndian.Uint32(tb[4:8])
 				p := 8
 				if tflags&0x000001 != 0 {
 					if len(tb) < p+4 {
-						return nil, false, errors.New("short trun data offset")
+						return false, errors.New("short trun data offset")
 					}
-					cursor = base + int(int32(binary.BigEndian.Uint32(tb[p:])))
+					cursor = base + int64(int32(binary.BigEndian.Uint32(tb[p:])))
 					cursorSet = true
 					p += 4
 				}
@@ -438,90 +549,117 @@ func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
 					p += 4
 				}
 				if !cursorSet {
-					return nil, false, errors.New("trun without data offset")
+					return false, errors.New("trun without data offset")
+				}
+				if p > len(tb) {
+					return false, errors.New("short trun box")
 				}
 				for s := uint32(0); s < count; s++ {
 					if tflags&0x000100 != 0 { // sample duration
+						if len(tb) < p+4 {
+							return false, errors.New("short trun sample entry")
+						}
 						p += 4
 					}
-					var size uint32
+					var sampleSize uint32
 					if tflags&0x000200 != 0 { // sample size
 						if len(tb) < p+4 {
-							return nil, false, errors.New("short trun sample entry")
+							return false, errors.New("short trun sample entry")
 						}
-						size = binary.BigEndian.Uint32(tb[p:])
+						sampleSize = binary.BigEndian.Uint32(tb[p:])
 						p += 4
 					} else {
-						size = defaultSize
+						sampleSize = defaultSize
 					}
 					if tflags&0x000400 != 0 { // sample flags
+						if len(tb) < p+4 {
+							return false, errors.New("short trun sample entry")
+						}
 						p += 4
 					}
 					if tflags&0x000800 != 0 { // composition time offset
+						if len(tb) < p+4 {
+							return false, errors.New("short trun sample entry")
+						}
 						p += 4
 					}
-					if size == 0 {
-						return nil, false, errors.New("zero-sized AAC sample")
+					if sampleSize == 0 {
+						return false, errors.New("zero-sized AAC sample")
 					}
-					if cursor < 0 || cursor+int(size) > len(data) {
-						return nil, false, errors.New("AAC sample data out of range")
+					if cursor < 0 || cursor > size-int64(fb.start) || int64(sampleSize) > size-int64(fb.start)-cursor {
+						return false, errors.New("AAC sample data out of range")
 					}
-					frame, err := adtsFrame(cfg, data[cursor:cursor+int(size)])
+					header, err := adtsHeader(cfg, int(sampleSize))
 					if err != nil {
-						return nil, false, err
+						return false, err
 					}
-					buf.Write(frame)
-					cursor += int(size)
+					if _, err := dst.Write(header[:]); err != nil {
+						return false, err
+					}
+					if err := copyRange(dst, src, int64(fb.start)+cursor, int64(sampleSize), buf); err != nil {
+						return false, err
+					}
+					cursor += int64(sampleSize)
 					samples++
 				}
 			}
 		}
 	}
 	if samples == 0 {
-		return nil, false, errors.New("fragmented MP4 has no audio samples")
+		return false, errors.New("fragmented MP4 has no audio samples")
+	}
+	return true, nil
+}
+
+// fragmentedMP4ToADTS is the in-memory entry point used by tests.
+func fragmentedMP4ToADTS(data []byte) (out []byte, converted bool, err error) {
+	var buf bytes.Buffer
+	converted, err = convertFragmentedMP4(bytes.NewReader(data), int64(len(data)), &buf)
+	if err != nil || !converted {
+		return nil, converted, err
 	}
 	return buf.Bytes(), true, nil
 }
 
-// convertFragmentedRecording normalizes a downloaded temporary recording in
-// place. It reports whether the file was rewritten; recordings that are not
-// fragmented MP4, or that cannot be converted, are left as they were so
+// convertFragmentedRecording normalizes a downloaded temporary recording by
+// streaming it into a new unlinked ADTS temp file. The returned file is
+// positioned at offset 0. Non-fragmented MP4 and MP3 recordings are returned
+// unchanged, and on conversion failure the original file is also returned so
 // playback can still try Luna's decoder directly.
-func convertFragmentedRecording(f *os.File) (bool, error) {
+func convertFragmentedRecording(f *os.File) (out *os.File, converted bool, err error) {
 	info, err := f.Stat()
 	if err != nil {
-		return false, err
+		return f, false, err
 	}
 	if info.Size() < 8 || info.Size() > 32<<20 {
-		return false, nil
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return f, false, err
+		}
+		return f, false, nil
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return false, err
-	}
-	data, err := io.ReadAll(f)
+	tmp, err := os.CreateTemp("", "music-light-*.adts")
 	if err != nil {
-		return false, err
+		return f, false, err
 	}
-	out, converted, err := fragmentedMP4ToADTS(data)
-	if err != nil {
-		_, _ = f.Seek(0, io.SeekStart)
-		return false, err
+	// Unlink immediately on Unix so no audio cache can persist if Luna kills
+	// the plugin mid-conversion. Windows keeps an open file locked until close;
+	// there this simply fails and the temp file is removed in the error path.
+	_ = os.Remove(tmp.Name())
+	bw := bufio.NewWriterSize(tmp, 32<<10)
+	converted, err = convertFragmentedMP4(f, info.Size(), bw)
+	if err == nil && converted {
+		err = bw.Flush()
 	}
-	if !converted {
-		_, _ = f.Seek(0, io.SeekStart)
-		return false, nil
+	if err != nil || !converted {
+		tmp.Close()
+		if _, serr := f.Seek(0, io.SeekStart); err == nil {
+			err = serr
+		}
+		return f, false, err
 	}
-	if err := f.Truncate(0); err != nil {
-		return false, err
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		tmp.Close()
+		return f, false, err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return false, err
-	}
-	if _, err := f.Write(out); err != nil {
-		return false, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return false, err
-	}
-	return true, nil
+	return tmp, true, nil
 }
