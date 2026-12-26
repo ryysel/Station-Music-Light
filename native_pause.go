@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"sync"
@@ -35,7 +36,11 @@ func (q *quasarReady) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 func quasarPause(parent context.Context, allowed func() bool) error {
-	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	// q cli starts a full maind instance and prints the readiness marker only
+	// after ~3 s on Mini 2; under playback load it can take longer. The old 4 s
+	// limit used on the first ready marker's wait left no time for the pause
+	// handshake once the client connected.
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -60,7 +65,7 @@ func quasarPause(parent context.Context, allowed func() bool) error {
 	case <-q.ready:
 	case <-ctx.Done():
 		<-done
-		return ctx.Err()
+		return fmt.Errorf("native pause client did not connect: %w", ctx.Err())
 	case <-done:
 		return errors.New("native pause client exited before ready")
 	}

@@ -189,13 +189,16 @@ func quasarText(parent context.Context, word string, allowed func() bool) error 
 	if word == "пауза" {
 		return quasarPause(parent, allowed)
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")
 	cmd.Dir = quasarDir
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	q := &quasarReady{ready: make(chan struct{})}
+	cmd.Stdout = q
+	cmd.Stderr = q
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -204,7 +207,17 @@ func quasarText(parent context.Context, word string, allowed func() bool) error 
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	if !waitFor(ctx, 500*time.Millisecond) {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-q.ready:
+	case <-ctx.Done():
+		<-done
+		return fmt.Errorf("native command client did not connect: %w", ctx.Err())
+	case <-done:
+		return fmt.Errorf("native command client exited before ready")
+	}
+	if !waitFor(ctx, 200*time.Millisecond) {
 		err = ctx.Err()
 	} else {
 		_, err = io.WriteString(input, "q\n")
@@ -221,17 +234,11 @@ func quasarText(parent context.Context, word string, allowed func() bool) error 
 	if err != nil {
 		cancel()
 	} else {
-		if word == "пауза" {
-			deadline := time.Now().Add(800 * time.Millisecond)
-			for time.Now().Before(deadline) && !nativeTrack().quiet() && waitFor(ctx, 50*time.Millisecond) {
-			}
-		} else {
-			waitFor(ctx, 800*time.Millisecond)
-		}
+		waitFor(ctx, 800*time.Millisecond)
 		_, _ = io.WriteString(input, "x\n")
 	}
 	input.Close()
-	exit := cmd.Wait()
+	exit := <-done
 	if err != nil {
 		return err
 	}
