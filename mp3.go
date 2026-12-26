@@ -118,3 +118,21 @@ func recordingDuration(f *os.File) (time.Duration, error) {
 	}
 	return adtsDuration(data)
 }
+
+// mp3RecordingDuration accepts only MPEG audio, so Station 2's native MP3
+// renderer is not selected for converted ADTS recordings.
+func mp3RecordingDuration(f *os.File) (time.Duration, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() == 0 || info.Size() > 32<<20 {
+		return 0, fmt.Errorf("invalid recording size")
+	}
+	data, err := unix.Mmap(int(f.Fd()), 0, int(info.Size()), unix.PROT_READ, unix.MAP_PRIVATE)
+	if err != nil {
+		return 0, errUnsupported
+	}
+	defer unix.Munmap(data)
+	return mp3Duration(data)
+}

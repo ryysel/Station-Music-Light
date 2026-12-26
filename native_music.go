@@ -76,7 +76,7 @@ func nativeMP3(file *os.File) bool {
 	if file == nil {
 		return false
 	}
-	_, e := recordingDuration(file)
+	_, e := mp3RecordingDuration(file)
 	return e == nil
 }
 func prepareNative(ctx context.Context, t musicTrack, file *os.File, offset, duration time.Duration) (*nativeSong, error) {

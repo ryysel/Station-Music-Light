@@ -37,10 +37,9 @@ func (q *quasarReady) Write(b []byte) (int, error) {
 }
 func quasarPause(parent context.Context, allowed func() bool) error {
 	// q cli starts a full maind instance and prints the readiness marker only
-	// after ~3 s on Mini 2; under playback load it can take longer. The old 4 s
-	// limit used on the first ready marker's wait left no time for the pause
-	// handshake once the client connected.
-	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	// after ~3 s on Mini 2; under playback load it can take longer. Keep a
+	// generous bound so a slow startup does not abort the handoff.
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

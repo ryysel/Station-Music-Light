@@ -189,7 +189,7 @@ func quasarText(parent context.Context, word string, allowed func() bool) error 
 	if word == "пауза" {
 		return quasarPause(parent, allowed)
 	}
-	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")
 	cmd.Dir = quasarDir

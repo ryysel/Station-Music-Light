@@ -286,32 +286,38 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	var d *pcmDecoder
 	// The same open file already passed the length and decoder checks. Reserve
 	// the group and pause the wrong stock stream before restarting its decoder.
+	// For a solo recording whose duration is known from its header, the decoder
+	// is opened only after the native pause: starting luna decode and the q cli
+	// maind instance together overloads the station, causing audio dropouts and
+	// q cli connection timeouts.
 	if duration == 0 || t.group == "" {
 		duration, err = recordingDuration(f)
 		slow := errors.Is(err, errUnsupported)
 		if err != nil && !slow {
 			return err
 		}
-		d, err = openRecording(lifetime, f)
-		if err != nil {
-			// Superseding a selection can kill the decoder before its first
-			// PCM block. The resulting pipe EOF is not a corrupt recording.
-			if lifetime.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("cannot decode replacement: %w", err)
-		}
-		defer d.close()
-		if slow {
-			duration, err = d.duration()
-			if err != nil {
-				return err
-			}
+		if slow || t.group != "" {
 			d, err = openRecording(lifetime, f)
 			if err != nil {
-				return err
+				// Superseding a selection can kill the decoder before its first
+				// PCM block. The resulting pipe EOF is not a corrupt recording.
+				if lifetime.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("cannot decode replacement: %w", err)
 			}
 			defer d.close()
+			if slow {
+				duration, err = d.duration()
+				if err != nil {
+					return err
+				}
+				d, err = openRecording(lifetime, f)
+				if err != nil {
+					return err
+				}
+				defer d.close()
+			}
 		}
 		if duration < time.Second || duration > 20*time.Minute {
 			return fmt.Errorf("unsupported recording length")
@@ -404,6 +410,17 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 		if offset >= duration {
 			return fmt.Errorf("native position exceeds recording duration")
 		}
+		if d == nil && !(p.art.nativeMusic.Load() && nativeMP3(f)) {
+			decoder, derr := openRecording(session, f)
+			if derr != nil {
+				if session.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("cannot decode replacement: %w", derr)
+			}
+			d = decoder
+			defer d.close()
+		}
 		log.Printf("Full Music: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
 		limited, end := context.WithTimeout(session, duration-offset+20*time.Second)
 		defer end()
@@ -454,6 +471,17 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 			}
 			n = int64(played/time.Millisecond) * bytesPerSecond / 1000
 		} else {
+			if d == nil {
+				decoder, derr := openRecording(session, f)
+				if derr != nil {
+					if session.Err() != nil {
+						return nil
+					}
+					return fmt.Errorf("cannot decode replacement: %w", derr)
+				}
+				d = decoder
+				defer d.close()
+			}
 			n, err = d.play(limited, offset, duration)
 			if !d.outputStart.IsZero() {
 				played = min(time.Since(d.outputStart), pcmDuration(n))
