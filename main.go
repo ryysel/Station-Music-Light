@@ -245,7 +245,10 @@ func run(ctx context.Context, l luna) {
 	}
 	var mix playbackMix
 	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
-		mix, _ = parsePlaybackMix(string(conf))
+		mix, err = configuredPlaybackMix(lights.model, string(conf))
+		if err != nil && lights.model == "mango" {
+			log.Printf("Music Light: spectrum unavailable: %v", err)
+		}
 	}
 	state := os.Getenv("LUNA_PLUGIN_STATE")
 	panel := newLightPanel(state, lights, mix.pcm != "")

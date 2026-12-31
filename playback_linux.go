@@ -14,10 +14,11 @@ import (
 )
 
 // Use the firmware speaker mixer; never attach to a segment just because it
-// has a plausible buffer size. ALSA places the mixing sums at ipc_key+1.
+// has a plausible buffer size. Mango has a separate nested path.
 type playbackMix struct {
-	key int
-	pcm string
+	key   int
+	pcm   string
+	mango bool
 }
 
 var keyField = regexp.MustCompile(`(?m)^\s*ipc_key\s+(\d+)\b`)
@@ -62,13 +63,17 @@ func parsePlaybackMix(text string) (playbackMix, error) {
 		if sub == "" {
 			sub = "0"
 		}
-		return playbackMix{key + 1, fmt.Sprintf("/proc/asound/card%s/pcm%sp/sub%s/", h[1], h[2], sub)}, nil
+		return playbackMix{key: key + 1, pcm: fmt.Sprintf("/proc/asound/card%s/pcm%sp/sub%s/", h[1], h[2], sub)}, nil
 	}
 	return playbackMix{}, fmt.Errorf("unsupported ALSA playback mixer")
 }
 func (m playbackMix) stockPlayerAlone() bool {
 	if m.pcm == "" {
 		return false
+	}
+	if m.mango {
+		id, err := unix.SysvShmGet(m.key, mangoFrames*8, 0)
+		return err == nil && m.mangoOwner(id, true)
 	}
 	data, err := os.ReadFile("/proc/sysvipc/shm")
 	if err != nil {
@@ -88,7 +93,7 @@ func (m playbackMix) stockPlayerAlone() bool {
 	}
 	return false
 }
-func (m playbackMix) sample(s *spectrum, envelope *float64) bool {
+func (m playbackMix) sample(s *spectrum, envelope *float64, stock bool) bool {
 	pcm := m.pcm
 	if pcm == "" {
 		return false
@@ -118,6 +123,9 @@ func (m playbackMix) sample(s *spectrum, envelope *float64) bool {
 	if err != nil || rate < 22050 || rate > 192000 {
 		return false
 	}
+	if m.mango && (frames != mangoFrames || fields["format"] != "S16_LE" || rate != 48000) {
+		return false
+	}
 	s.rate = rate
 	status, err := os.ReadFile(pcm + "status")
 	if err != nil || !bytes.HasPrefix(status, []byte("state: RUNNING\n")) {
@@ -138,7 +146,7 @@ func (m playbackMix) sample(s *spectrum, envelope *float64) bool {
 	}
 	size := frames * 2 * 4
 	id, err := unix.SysvShmGet(m.key, size, 0)
-	if err != nil {
+	if err != nil || m.mango && !m.mangoOwner(id, stock) {
 		return false
 	}
 	ring, err := unix.SysvShmAttach(id, 0, unix.SHM_RDONLY)

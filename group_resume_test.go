@@ -119,6 +119,7 @@ func TestGroupResumeFinalSpeech(t *testing.T) {
 		select {
 		case e := <-frames:
 			json.NewEncoder(w).Encode(e)
+		case <-ctx.Done(): // the POST body can keep the server request active during teardown
 		case <-r.Context().Done():
 		}
 	}))

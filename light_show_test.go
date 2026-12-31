@@ -17,12 +17,14 @@ import (
 )
 
 type fakeLightMix struct {
-	stock, pcm bool
-	onSample   func()
+	stock, pcm   bool
+	checkedStock bool
+	onSample     func()
 }
 
 func (m *fakeLightMix) stockPlayerAlone() bool { return m.stock }
-func (m *fakeLightMix) sample(s *spectrum, _ *float64) bool {
+func (m *fakeLightMix) sample(s *spectrum, _ *float64, stock bool) bool {
+	m.checkedStock = stock
 	if m.onSample != nil {
 		m.onSample()
 	}
@@ -275,5 +277,66 @@ func TestLightShowReleaseAfterLogoChange(t *testing.T) {
 	frame, err := fb.currentFrame()
 	if err != nil || len(bytes.Trim(frame[:offset], "\x00")) != 0 || frame[offset] != 111 {
 		t.Fatal("failed to release only our pixels", err)
+	}
+}
+
+func TestStreetDisplayOwnership(t *testing.T) {
+	for _, zone := range []string{"ring", "logo"} {
+		t.Run(zone, func(t *testing.T) {
+			var frames, releases atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/led/" + zone:
+					frames.Add(1)
+				case "/led/off/" + zone:
+					if releases.Add(1) == 1 {
+						http.Error(w, "retry", http.StatusServiceUnavailable)
+					}
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer api.Close()
+			d, m := testLightShow(t)
+			count := 3
+			if zone == "ring" {
+				count = 4
+			}
+			d.out = output{model: "mango", count: count, path: "/led/" + zone, l: luna{api.URL, "fixture", api.Client()}}
+			ctx := context.Background()
+			eq := lightMode("eq")
+			if got := d.tick(ctx, eq); got != "eq" || m.checkedStock || frames.Load() != 1 {
+				t.Fatal("replacement", got)
+			}
+			m.onSample = func() { d.art.speechIdleUntil.Store(0) }
+			if got := d.tick(ctx, eq); got != "speech" || !d.owned || releases.Load() != 1 {
+				t.Fatal("lost release retry", got)
+			}
+			m.onSample = nil
+			d.tick(ctx, eq)
+			d.tick(ctx, eq)
+			if d.owned || frames.Load() != 1 || releases.Load() != 2 {
+				t.Fatal("stale frame or repeated release")
+			}
+			d.art.speechIdleUntil.Store(time.Now().Add(time.Minute).UnixNano())
+			d.art.replacement.Store(nil)
+			d.art.color.Store(&[3]float64{1, 0, 0})
+			m.stock, m.pcm = true, false
+			for _, name := range []string{"cover", "auto"} {
+				m.checkedStock = false
+				if got := d.tick(ctx, lightMode(name)); got != "no_pcm" || !m.checkedStock || frames.Load() != 1 {
+					t.Fatal("stale stock cover", name, got)
+				}
+			}
+			m.pcm = true
+			if got := d.tick(ctx, lightMode("cover")); got != "cover" || frames.Load() != 2 {
+				t.Fatal("missing cover", got)
+			}
+			stop := holdReceiver(t, d.lock, false)
+			defer stop()
+			if got := d.tick(ctx, eq); got != "airplay" || d.owned || releases.Load() != 2 {
+				t.Fatal("late Off over AirPlay", got)
+			}
+		})
 	}
 }

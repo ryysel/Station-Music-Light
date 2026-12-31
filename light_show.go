@@ -13,7 +13,7 @@ import (
 
 type lightMixer interface {
 	stockPlayerAlone() bool
-	sample(*spectrum, *float64) bool
+	sample(*spectrum, *float64, bool) bool
 }
 
 // All rendering state belongs to the display goroutine. Playback never
@@ -48,7 +48,9 @@ func (d *lightShow) release(ctx context.Context) {
 	}
 	// A late ring Off can erase the next owner's first frame. Station 2
 	// compares the last panel frame before clearing any pixels.
-	if d.out.fb == nil && (!d.idle() || airplayPlaying(d.lock)) {
+	// On Street, drawing detaches a firmware trigger. Release our own
+	// frame during speech, but never send a late Off over AirPlay.
+	if d.out.fb == nil && (airplayPlaying(d.lock) || (d.out.model != "mango" && !d.idle())) {
 		d.owned = false
 	} else if d.out.off(ctx) == nil {
 		d.owned = false
@@ -175,8 +177,11 @@ func (d *lightShow) tick(ctx context.Context, s *lightSnapshot) string {
 		d.resetAudio()
 		return "idle"
 	}
-	animated := (delegate || cfg.Mode != "cover") && d.mix.sample(&d.audio, &d.envelope)
-	if (delegate || effect) && !animated {
+	// On Street, validate the stock PCM and its owner even in cover mode.
+	// A paused track can leave both its artwork and a mixer segment behind.
+	needsPCM := delegate || effect || (stock && d.out.model == "mango")
+	animated := (needsPCM || cfg.Mode != "cover") && d.mix.sample(&d.audio, &d.envelope, stock)
+	if needsPCM && !animated {
 		d.clearPalette(ctx)
 		d.release(ctx)
 		d.resetAudio()
