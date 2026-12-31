@@ -31,6 +31,8 @@ type lightShow struct {
 	audio          spectrum
 	envelope       float64
 	owned          bool
+	lastPCMFrame   time.Time
+	litPCM         *musicTrack
 	lit            *musicTrack
 	firmware       bool
 	follower       followerPlayback
@@ -43,6 +45,8 @@ func (d *lightShow) idle() bool {
 }
 
 func (d *lightShow) release(ctx context.Context) {
+	d.lastPCMFrame = time.Time{}
+	d.litPCM = nil
 	if !d.owned {
 		return
 	}
@@ -182,6 +186,13 @@ func (d *lightShow) tick(ctx context.Context, s *lightSnapshot) string {
 	needsPCM := delegate || effect || (stock && d.out.model == "mango")
 	animated := (needsPCM || cfg.Mode != "cover") && d.mix.sample(&d.audio, &d.envelope, stock)
 	if needsPCM && !animated {
+		// A second dmix client can appear a few ticks before AirPlay
+		// acquires playback.lock. Keep only the last confirmed frame;
+		// missing samples must never extend the grace period. Speech,
+		// stop, disabled lights and a receiver lock bypass this path.
+		if d.out.model == "mango" && d.owned && track != nil && track == d.litPCM && d.idle() && ctx.Err() == nil && time.Since(d.lastPCMFrame) < 400*time.Millisecond {
+			return "no_pcm"
+		}
 		d.clearPalette(ctx)
 		d.release(ctx)
 		d.resetAudio()
@@ -244,6 +255,13 @@ func (d *lightShow) draw(ctx context.Context, cfg lightwire.Settings, track *mus
 		return "error"
 	}
 	d.owned = true
+	if d.out.model == "mango" && animated && track != nil {
+		d.lastPCMFrame = time.Now()
+		d.litPCM = track
+	} else {
+		d.lastPCMFrame = time.Time{}
+		d.litPCM = nil
+	}
 	if d.firmware {
 		d.clearPalette(ctx)
 		d.firmware = false

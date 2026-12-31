@@ -15,6 +15,7 @@ import (
 // for each of the two title requests. A pre-existing player or a later
 // selection of the same ID is not a response to that request.
 type editionGate struct {
+	pauseDir                             string // only the native player supplies a real CLI
 	previous, active                     logCursor
 	last, heard, play, consumed, claimed time.Time
 	voice, answer                        string
@@ -147,6 +148,37 @@ func (g *editionGate) bound(path string, req *resumeRequest, now time.Time) bool
 		!g.play.Before(req.at.Add(-500*time.Millisecond)) && !g.play.After(now)
 }
 
+// A single supplemental title with matching credits has the same
+// identity regardless of catalog ordering. Overlap only its metadata
+// with revalidation, never prepare audio early. Always join on exit.
+func refreshEdition(ctx context.Context, c *http.Client, store *indexStore, current func() bool, hint edition) (*trackIndex, publicTitle) {
+	var title publicTitle
+	if hint.id != "" {
+		lookup, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		var ok bool
+		go func() {
+			defer close(done)
+			title, ok = publicSong(lookup, c, hint.id)
+		}()
+		defer func() { cancel(); <-done }()
+		index, err := store.update(ctx, c)
+		if err != nil || !current() {
+			return nil, publicTitle{}
+		}
+		<-done
+		if !ok {
+			return nil, publicTitle{}
+		}
+		return index, title
+	}
+	index, err := store.update(ctx, c)
+	if err != nil || !current() {
+		return nil, publicTitle{}
+	}
+	return index, title
+}
+
 func (g *editionGate) try(ctx context.Context, p fullPlayer, c *http.Client, store *indexStore, rooms *musicGroup, native musicTrack, path string) (bool, error) {
 	req := p.art.lastSpeech.Load()
 	now := time.Now()
@@ -228,6 +260,8 @@ func (g *editionGate) try(ctx context.Context, p fullPlayer, c *http.Client, sto
 	lookup, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	var selected publicTitle
+	soloMango := p.art.mangoBuffer.Load() && native.group == "" && rooms != nil && len(rooms.Members) == 0
+	var predicted edition
 	if !radio {
 		var ok bool
 		selected, ok = publicSong(lookup, c, native.id)
@@ -237,9 +271,22 @@ func (g *editionGate) try(ctx context.Context, p fullPlayer, c *http.Client, sto
 		if _, alternate := editionName(selected.songTitle); !alternate {
 			return false, nil
 		}
+		// The native player chose an alternate for a fresh solo request.
+		// Overlap CLI startup with catalog checks and MP3 preparation.
+		if soloMango {
+			if g.pauseDir != "" {
+				closePause := p.warmPause(ctx, g.pauseDir)
+				defer closePause()
+			}
+			if len(req.edition.candidates) == 1 {
+				if hint, ok := req.edition.choose(native.id, selected.songTitle, nil); ok && !virtualSong(hint.id) {
+					predicted = hint
+				}
+			}
+		}
 	}
-	index, err := store.update(lookup, c)
-	if err != nil || !current() {
+	index, original := refreshEdition(lookup, c, store, current, predicted)
+	if index == nil {
 		return false, nil
 	}
 	var target edition
@@ -271,9 +318,12 @@ func (g *editionGate) try(ctx context.Context, p fullPlayer, c *http.Client, sto
 			return false, nil
 		}
 	} else {
-		original, ok := publicSong(lookup, c, target.id)
-		if !ok {
-			return false, nil
+		if target != predicted {
+			var ok bool
+			original, ok = publicSong(lookup, c, target.id)
+			if !ok {
+				return false, nil
+			}
 		}
 		fresh := editionBook{}
 		fresh.add(target.id, original.songTitle)
@@ -292,9 +342,12 @@ func (g *editionGate) try(ctx context.Context, p fullPlayer, c *http.Client, sto
 		log.Printf("Full Music: preparing exact track %s instead of radio", target.id)
 	} else {
 		log.Printf("Full Music: preparing full track %s for alternate %s", target.id, native.id)
+		if soloMango {
+			log.Printf("Full Music: selection ms: wait=%d lookup=%d overlap=%t", now.Sub(issued).Milliseconds(), time.Since(now).Milliseconds(), predicted == target)
+		}
 	}
 	plan := recoveryPlan{index: index, recording: rec, current: current, source: native, deadline: req.at.Add(25 * time.Second)}
-	err = p.replaceSelection(ctx, c, store, track, rooms, nil, &plan)
+	err := p.replaceSelection(ctx, c, store, track, rooms, nil, &plan)
 	if native.group == "" && !plan.startedPlayback && err == nil && ctx.Err() == nil {
 		log.Printf("Full Music: track %s: selection changed before handoff", target.id)
 	}

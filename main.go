@@ -263,6 +263,7 @@ func run(ctx context.Context, l luna) {
 		<-ctx.Done()
 		return
 	}
+	art.mangoBuffer.Store(lights.model == "mango")
 	if lights.fb != nil {
 		defer lights.fb.Close()
 	}

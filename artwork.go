@@ -208,6 +208,7 @@ func nativeTrack() musicTrack {
 }
 
 type nativeArtwork struct {
+	mangoBuffer     atomic.Bool // enabled only after Luna reports the device model
 	library         atomic.Pointer[indexStore]
 	speechIdleUntil atomic.Int64
 	volumeControl   atomic.Pointer[volumeControl]

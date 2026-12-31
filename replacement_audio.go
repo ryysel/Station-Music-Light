@@ -30,39 +30,89 @@ func fullMusicEnabled() bool {
 // Unlink the temporary file immediately. No persistent audio cache, even if
 // Luna kills a plugin mid-download. Keep space available for the firmware.
 func downloadRecording(ctx context.Context, c *http.Client, rec recording) (*os.File, error) {
+	f, _, err := prepareRecording(ctx, c, rec, "")
+	return f, err
+}
+
+func prepareRecording(ctx context.Context, c *http.Client, rec recording, decoder string) (*os.File, *mp3Buffer, error) {
 	if !publicTrackURL.MatchString(rec.url) && !originalTrackURL.MatchString(rec.url) {
-		return nil, fmt.Errorf("unsupported audio store")
+		return nil, nil, fmt.Errorf("unsupported audio store")
 	}
-	resp, err := publicGet(ctx, c, rec.url)
+	transfer, cancelTransfer := context.WithCancel(ctx)
+	resp, err := publicGet(transfer, c, rec.url)
 	if err != nil {
-		return nil, err
+		cancelTransfer()
+		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	var async bool
+	defer func() {
+		if !async {
+			resp.Body.Close()
+			cancelTransfer()
+		}
+	}()
 	var space syscall.Statfs_t
 	if err = syscall.Statfs(os.TempDir(), &space); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	limit := min(int64(32<<20), int64(space.Bavail)*int64(space.Bsize)-(12<<20))
 	if limit < 65536 || resp.ContentLength > limit {
-		return nil, fmt.Errorf("recording exceeds available space")
+		return nil, nil, fmt.Errorf("recording exceeds available space")
 	}
 	f, err := os.CreateTemp("", "music-light-*.audio")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = os.Remove(f.Name()); err != nil {
 		f.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
-	if err == nil && (n < 1024 || n > limit || (resp.ContentLength >= 0 && n != resp.ContentLength)) {
-		err = fmt.Errorf("incomplete or oversized recording")
+	var n int64
+	if decoder != "" && limit > mp3Lead && (resp.ContentLength < 0 || resp.ContentLength > mp3Lead) {
+		started := time.Now()
+		for _, size := range []int64{mp3First, mp3Lead} {
+			if size == mp3First && resp.ContentLength < 0 {
+				continue
+			}
+			written, readErr := io.CopyN(f, resp.Body, size-n)
+			n += written
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				f.Close()
+				return nil, nil, readErr
+			}
+			if size == mp3First && time.Since(started) > 1200*time.Millisecond {
+				continue
+			}
+			duration := bufferedDuration(f, resp.ContentLength, rec, size)
+			if duration == 0 {
+				continue
+			}
+			async = true
+			b, err := startBuffered(ctx, decoder, f, resp, cancelTransfer, limit, n, duration, rec)
+			if err != nil {
+				f.Close()
+				return nil, nil, err
+			}
+			return f, b, nil
+		}
 	}
-	if err != nil {
+	if err := finishRecording(f, resp, limit, n); err != nil {
 		f.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return f, nil
+	return f, nil, nil
+}
+
+func finishRecording(f *os.File, resp *http.Response, limit, already int64) error {
+	n, err := io.Copy(f, io.LimitReader(resp.Body, limit-already+1))
+	n += already
+	if err == nil && (n < 1024 || n > limit || (resp.ContentLength >= 0 && n != resp.ContentLength)) {
+		return fmt.Errorf("incomplete or oversized recording")
+	}
+	return err
 }
 
 type pcmCount struct{ bytes int64 }
@@ -81,15 +131,19 @@ type pcmDecoder struct {
 }
 
 func startDecoder(ctx context.Context, file *os.File) (*pcmDecoder, error) {
+	cmd := exec.CommandContext(ctx, mediaTool(), "decode")
+	cmd.ExtraFiles = []*os.File{file}
+	cmd.Stderr = os.Stderr
+	return pipeDecoder(cmd)
+}
+
+func pipeDecoder(cmd *exec.Cmd) (*pcmDecoder, error) {
 	rd, wr, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	defer wr.Close()
-	cmd := exec.CommandContext(ctx, mediaTool(), "decode")
-	cmd.ExtraFiles = []*os.File{file}
 	cmd.Stdout = wr
-	cmd.Stderr = os.Stderr
 	if err = cmd.Start(); err != nil {
 		rd.Close()
 		return nil, err
@@ -115,8 +169,11 @@ func openRecording(ctx context.Context, f *os.File) (*pcmDecoder, error) {
 	if err != nil {
 		return nil, err
 	}
+	return primeDecoder(d)
+}
+func primeDecoder(d *pcmDecoder) (*pcmDecoder, error) {
 	prefix := make([]byte, bytesPerSecond/4)
-	if _, err = io.ReadFull(d.pcm, prefix); err != nil {
+	if _, err := io.ReadFull(d.pcm, prefix); err != nil {
 		d.close()
 		return nil, err
 	}

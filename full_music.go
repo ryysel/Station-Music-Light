@@ -24,7 +24,7 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	art.library.Store(&store)
 	defer art.library.Store(nil)
 	var recovery recoveryGate
-	var editions editionGate
+	editions := editionGate{pauseDir: quasarDir}
 	done := make(chan struct{})
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
@@ -259,8 +259,13 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 		f = group.cached
 		group.cached = nil
 	}
+	var buffered *mp3Buffer
 	if f == nil {
-		f, err = downloadRecording(lifetime, c, rec)
+		decoder := ""
+		if p.art.mangoBuffer.Load() && canBuffer(t, group, returning, recovered) {
+			decoder = "/usr/bin/mpg123"
+		}
+		f, buffered, err = prepareRecording(lifetime, c, rec, decoder)
 	}
 	if err != nil {
 		if lifetime.Err() != nil {
@@ -272,6 +277,14 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	// and the catalog accepted this recording. Keep the bookmark on failure.
 	validated := false
 	defer func() {
+		if buffered != nil {
+			// The writer must exit before closing the file. A partial file
+			// cannot be reused even when the owner saved a playhead.
+			cancel()
+			<-buffered.done
+			validated = validated && buffered.err == nil
+			duration = buffered.actual
+		}
 		if validated && group != nil && group.bookmark.id == t.id && ctx.Err() == nil {
 			group.forgetRecording()
 			group.cached = f
@@ -286,7 +299,11 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 	var d *pcmDecoder
 	// The same open file already passed the length and decoder checks. Reserve
 	// the group and pause the wrong stock stream before restarting its decoder.
-	if duration == 0 || t.group == "" {
+	if buffered != nil {
+		d, duration = buffered.decoder, buffered.duration
+		defer buffered.close()
+		log.Printf("Full Music: MP3 buffer ready after %d ms, prefix %d KiB", time.Since(observed).Milliseconds(), buffered.first>>10)
+	} else if duration == 0 || t.group == "" {
 		duration, err = recordingDuration(f)
 		slow := errors.Is(err, errUnsupported)
 		if err != nil && !slow {
@@ -334,6 +351,9 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 		t.cover = latest.cover
 	}
 	valid := func() bool {
+		if buffered != nil && buffered.failed() {
+			return false
+		}
 		latest := store.current.Load()
 		if recovered != nil {
 			return (recovered.deadline.IsZero() || time.Now().Before(recovered.deadline)) && latest == recovered.index && p.interrupts.Load() == generation && recovered.current()
@@ -413,7 +433,7 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 		var err error
 		played := time.Duration(0)
 		var playing *soloPlayback
-		if p.art.nativeMusic.Load() && nativeMP3(f) {
+		if buffered == nil && p.art.nativeMusic.Load() && nativeMP3(f) {
 			// Prepare under the solo cancellation scope. Once started, only a
 			// positively identified promotion may extend playback beyond it.
 			nativeCtx, stopNative := context.WithTimeout(ctx, duration-offset+20*time.Second)
@@ -455,6 +475,12 @@ func (p fullPlayer) replaceSelection(ctx context.Context, c *http.Client, store 
 			n = int64(played/time.Millisecond) * bytesPerSecond / 1000
 		} else {
 			n, err = d.play(limited, offset, duration)
+			if err == nil && buffered != nil {
+				<-buffered.done
+				if buffered.err != nil || (pcmDuration(n)-buffered.actual).Abs() > 150*time.Millisecond {
+					err = fmt.Errorf("incomplete buffered playback")
+				}
+			}
 			if !d.outputStart.IsZero() {
 				played = min(time.Since(d.outputStart), pcmDuration(n))
 			}
