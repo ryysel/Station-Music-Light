@@ -1,15 +1,7 @@
 package main
 
-// Station 2 has no /sys/class/leds ring: its 89-LED ring is an 89x1 XRGB
-// framebuffer. maind --platformd owns that framebuffer through its
-// led-animator thread and keeps repainting the stock idle pattern, so plain
-// framebuffer writes lose the race. This backend pauses only that thread with
-// ptrace while AirPlay owns the ring, paints whole frames, and detaches to
-// hand the ring back. If the supervisor dies the kernel detaches the tracee,
-// so the station's own indication resumes without a reboot.
-//
-// Station 2 is special: every sysfs model keeps using YAM's /led API.
-
+// The stock animator also writes this framebuffer. Only paint over a blank
+// frame or our own last frame, and yield as soon as the firmware draws.
 import (
 	"bytes"
 	"context"
@@ -17,18 +9,17 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 const (
-	station2FBPath  = "/dev/fb0"
-	station2FBSize  = "/sys/class/graphics/fb0/virtual_size"
-	station2FBDepth = "/sys/class/graphics/fb0/bits_per_pixel"
-	station2LEDs    = 89
+	station2FBPath    = "/dev/fb0"
+	station2FBSize    = "/sys/class/graphics/fb0/virtual_size"
+	station2FBDepth   = "/sys/class/graphics/fb0/bits_per_pixel"
+	station2LEDs      = 89
+	station2PanelLEDs = 84
 )
 
 type framebufferLED struct {
@@ -36,52 +27,6 @@ type framebufferLED struct {
 	file          *os.File
 	bytesPerPixel int
 	lastFrame     []byte
-	pid, tid      int
-	// lease pins every ptrace call to one OS thread. Linux makes the attaching
-	// thread the tracer, so attaching in the spectrum goroutine and detaching
-	// in the control loop would silently leave led-animator stopped.
-	lease *traceLease
-	// attach is a test hook. Production always uses attachAnimator.
-	attach func() error
-}
-
-type traceLease struct {
-	requests chan func() error
-	results  chan error
-	done     chan struct{}
-}
-
-func newTraceLease() *traceLease {
-	l := &traceLease{
-		requests: make(chan func() error),
-		results:  make(chan error),
-		done:     make(chan struct{}),
-	}
-	go l.loop()
-	return l
-}
-
-func (l *traceLease) loop() {
-	defer close(l.done)
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	for fn := range l.requests {
-		l.results <- fn()
-	}
-}
-
-func (l *traceLease) run(fn func() error) error {
-	select {
-	case l.requests <- fn:
-		return <-l.results
-	case <-l.done:
-		return errors.New("ptrace lease is closed")
-	}
-}
-
-func (l *traceLease) close() {
-	close(l.requests)
-	<-l.done
 }
 
 var errFramebufferBusy = errors.New("station ring is owned by the firmware")
@@ -91,7 +36,7 @@ func openStation2LED() (*framebufferLED, error) {
 }
 
 // openFramebufferLED verifies the exact Station 2 geometry before exposing the
-// device. Tests substitute temporary paths and disable the ptrace lease.
+// device. Tests substitute temporary paths.
 func openFramebufferLED(path, sizePath, depthPath string) (*framebufferLED, error) {
 	size, err := os.ReadFile(sizePath)
 	if err != nil {
@@ -117,147 +62,7 @@ func openFramebufferLED(path, sizePath, depthPath string) (*framebufferLED, erro
 	if err != nil {
 		return nil, err
 	}
-	led := &framebufferLED{file: f, bytesPerPixel: bytesPerPixel}
-	led.attach = led.attachAnimator
-	return led, nil
-}
-
-// ensureLocked takes the ring before the first write. It is a no-op when the
-// test hook is disabled. A missing or foreign led-animator is reported as busy
-// instead of racing the vendor indication.
-func (f *framebufferLED) ensureLocked() error {
-	if f.attach == nil {
-		return nil
-	}
-	if f.tid != 0 && threadMatches(f.pid, f.tid) {
-		return nil
-	}
-	if f.tid != 0 {
-		_ = f.detachAnimator()
-	}
-	if err := f.attach(); err != nil {
-		return errFramebufferBusy
-	}
-	return nil
-}
-
-// attachAnimator freezes only the platformd LED thread. SIGSTOP would stop the
-// whole process, including buttons and cloud handling; ptrace is per thread.
-func (f *framebufferLED) attachAnimator() error {
-	_ = f.detachAnimator()
-	if f.lease == nil {
-		f.lease = newTraceLease()
-	}
-	return f.lease.run(func() error {
-		pid, tid, err := findLEDAnimator()
-		if err != nil {
-			return err
-		}
-		if err = syscall.PtraceAttach(tid); err != nil {
-			return err
-		}
-		if err = waitTraceStop(tid); err != nil {
-			_ = syscall.PtraceDetach(tid)
-			return err
-		}
-		f.pid, f.tid = pid, tid
-		f.lastFrame = nil
-		return nil
-	})
-}
-
-// detachAnimator resumes the station's own indication. It never paints black:
-// the firmware repaints its idle frame as soon as it is released.
-func (f *framebufferLED) detachAnimator() error {
-	if f.tid == 0 {
-		return nil
-	}
-	if f.lease == nil {
-		f.pid, f.tid = 0, 0
-		f.lastFrame = nil
-		return nil
-	}
-	tid := f.tid
-	return f.lease.run(func() error {
-		err := syscall.PtraceDetach(tid)
-		if err != nil && err != syscall.ESRCH {
-			return err
-		}
-		f.pid, f.tid = 0, 0
-		f.lastFrame = nil
-		return nil
-	})
-}
-
-func waitTraceStop(tid int) error {
-	for {
-		var status syscall.WaitStatus
-		_, err := syscall.Wait4(tid, &status, 0, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if status.Stopped() {
-			return nil
-		}
-		if status.Exited() || status.Signaled() {
-			return errors.New("led-animator exited while attaching")
-		}
-	}
-}
-
-// findLEDAnimator is intentionally strict: only a maind --platformd process
-// with a thread named led-animator qualifies. A wrong PID would freeze an
-// unrelated service.
-func findLEDAnimator() (int, int, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, 0, err
-	}
-	self := os.Getpid()
-	for _, entry := range entries {
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid == self {
-			continue
-		}
-		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		if err != nil || strings.TrimSpace(string(comm)) != "maind" {
-			continue
-		}
-		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if err != nil || !bytes.Contains(cmdline, []byte("--platformd")) {
-			continue
-		}
-		tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
-		if err != nil {
-			continue
-		}
-		for _, task := range tasks {
-			tid, err := strconv.Atoi(task.Name())
-			if err != nil {
-				continue
-			}
-			name, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/comm", pid, tid))
-			if err == nil && strings.TrimSpace(string(name)) == "led-animator" {
-				return pid, tid, nil
-			}
-		}
-	}
-	return 0, 0, errors.New("led-animator not found")
-}
-
-func threadMatches(pid, tid int) bool {
-	if pid <= 0 || tid <= 0 {
-		return false
-	}
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil || !bytes.Contains(cmdline, []byte("--platformd")) {
-		return false
-	}
-	name, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/comm", pid, tid))
-	return err == nil && strings.TrimSpace(string(name)) == "led-animator"
+	return &framebufferLED{file: f, bytesPerPixel: bytesPerPixel}, nil
 }
 
 func station2FrameFromColors(colors []string) ([]byte, error) {
@@ -306,17 +111,17 @@ func (f *framebufferLED) encodeRGB(frame []byte) ([]byte, error) {
 	return pixels, nil
 }
 
-func (f *framebufferLED) writeLocked(frame []byte) error {
+// A black RGBW framebuffer includes the fourth (white) channel.
+func (f *framebufferLED) currentFrame() ([]byte, error) {
 	if f.file == nil {
-		return os.ErrClosed
+		return nil, os.ErrClosed
 	}
-	pixels, err := f.encodeRGB(frame)
-	if err != nil {
-		return err
-	}
-	if bytes.Equal(pixels, f.lastFrame) {
-		return nil
-	}
+	pixels := make([]byte, station2LEDs*f.bytesPerPixel)
+	_, err := f.file.ReadAt(pixels, 0)
+	return pixels, err
+}
+
+func (f *framebufferLED) writePixels(pixels []byte) error {
 	n, err := f.file.WriteAt(pixels, 0)
 	if err != nil {
 		return err
@@ -324,7 +129,6 @@ func (f *framebufferLED) writeLocked(frame []byte) error {
 	if n != len(pixels) {
 		return io.ErrShortWrite
 	}
-	f.lastFrame = pixels
 	return nil
 }
 
@@ -333,37 +137,113 @@ func (f *framebufferLED) Colors(_ context.Context, colors []string) error {
 	if err != nil {
 		return err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.ensureLocked(); err != nil {
+	pixels, err := f.encodeRGB(frame)
+	if err != nil {
 		return err
 	}
-	return f.writeLocked(frame)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, err := f.currentFrame()
+	if err != nil {
+		return err
+	}
+	// The firmware may animate just the five logo LEDs. Keep using the
+	// whole frame when free, but yield the logo independently of the panel.
+	panel := station2PanelLEDs * f.bytesPerPixel
+	main := current[:panel]
+	if !bytes.HasPrefix(f.lastFrame, main) && len(bytes.Trim(main, "\x00")) != 0 {
+		f.lastFrame = nil
+		return errFramebufferBusy
+	}
+	if !bytes.Equal(current, f.lastFrame) && (f.lastFrame != nil || len(bytes.Trim(current[panel:], "\x00")) != 0) {
+		current, pixels = main, pixels[:panel]
+	}
+	if !bytes.Equal(current, pixels) {
+		if err := f.writePixels(pixels); err != nil {
+			return err
+		}
+	}
+	f.lastFrame = pixels
+	return nil
+}
+
+// Keep the cover visible only while the music renderer has no main-panel
+// frame. The five logo pixels are owned by the firmware, including during
+// a music handoff. Treat the RGBW white channel as illuminated too.
+func (f *framebufferLED) fillMusicGap(rgb [3]float64) (bool, error) {
+	return f.fillMusicGapAt(rgb, .35)
+}
+
+func (f *framebufferLED) fillMusicGapAt(rgb [3]float64, gain float64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, err := f.currentFrame()
+	if err != nil {
+		return false, err
+	}
+	main := current[:station2PanelLEDs*f.bytesPerPixel]
+	if !bytes.HasPrefix(current, f.lastFrame) || f.lastFrame == nil {
+		f.lastFrame = nil
+		if len(bytes.Trim(main, "\x00")) != 0 {
+			return false, nil
+		}
+	}
+	peak := max(rgb[0], rgb[1], rgb[2])
+	if peak <= 0 {
+		return false, f.releaseLocked()
+	}
+	pixel := make([]byte, f.bytesPerPixel)
+	for i, v := range rgb {
+		pixel[i] = byte(gain * 255 * v / peak)
+	}
+	fill := bytes.Repeat(pixel, station2PanelLEDs)
+	if !bytes.Equal(main, fill) {
+		if err := f.writePixels(fill); err != nil {
+			return false, err
+		}
+	}
+	f.lastFrame = fill
+	return true, nil
+}
+
+func (f *framebufferLED) releaseLocked() error {
+	if f.lastFrame == nil {
+		return nil
+	}
+	current, err := f.currentFrame()
+	if err != nil {
+		return err
+	}
+	// The firmware may have started a logo animation after our final
+	// full frame. In that case release only an unchanged main panel.
+	panel := station2PanelLEDs * f.bytesPerPixel
+	if len(f.lastFrame) > panel && !bytes.Equal(current, f.lastFrame) {
+		f.lastFrame = f.lastFrame[:panel]
+	}
+	if bytes.HasPrefix(current, f.lastFrame) {
+		current = current[:len(f.lastFrame)]
+		clear(current)
+		if err := f.writePixels(current); err != nil {
+			return err
+		}
+	}
+	f.lastFrame = nil
+	return nil
 }
 
 func (f *framebufferLED) Release(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.detachAnimator()
+	return f.releaseLocked()
 }
-
-func (f *framebufferLED) Off(ctx context.Context) error { return f.Release(ctx) }
 
 func (f *framebufferLED) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	err := f.detachAnimator()
-	if f.lease != nil {
-		f.lease.close()
-		f.lease = nil
-	}
 	if f.file == nil {
-		return err
+		return nil
 	}
-	closeErr := f.file.Close()
+	err := errors.Join(f.releaseLocked(), f.file.Close())
 	f.file = nil
-	if err == nil {
-		err = closeErr
-	}
 	return err
 }

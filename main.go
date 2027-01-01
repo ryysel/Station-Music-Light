@@ -6,15 +6,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
-
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/ryysel/Station-Music-Light/internal/lightwire"
 )
 
 type luna struct {
@@ -55,16 +59,82 @@ func (l luna) request(ctx context.Context, method, path string, body, out any) e
 	return err
 }
 
-func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64) {
+func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64, interrupts *atomic.Uint64, art *nativeArtwork) {
+	var lastTitleRequest string
 	for ctx.Err() == nil {
 		var e struct {
-			Phase string `json:"phase"`
+			Phase      string `json:"phase"`
+			Source     string `json:"source"`
+			RequestID  string `json:"request_id"`
+			Final      bool   `json:"final"`
+			Initial    bool   `json:"initial_snapshot"`
+			Transcript string `json:"transcript"`
 		}
 		err := l.post(ctx, "/speech/next", struct{}{}, &e)
+		if err == nil && !e.Initial && e.Final {
+			intent := playbackIntent(e.Transcript)
+			local := e.Source == "command"
+			if intent == "volume" {
+				now := time.Now()
+				if !local {
+					art.volumeAt.Store(now.UnixNano())
+				}
+				if c := art.volumeControl.Load(); c != nil {
+					c.heard(ctx, l, now, e.Source, e.Phase, e.RequestID, e.Transcript)
+				}
+			} else if e.Transcript != "" {
+				at := time.Now()
+				play := intent == "play" || intent == "play-everywhere"
+				if intent == "stop" {
+					art.stopAt.Store(at.UnixNano())
+				}
+				// A new title supersedes the last play even when the song ID is unchanged.
+				req := &resumeRequest{at: at, play: play, everywhere: intent == "play-everywhere", spotter: local}
+				if intent == "" && !local {
+					digest := sessionFingerprint(strings.ToLower(e.RequestID))
+					// A final transcript can recur on a state change. Older
+					// firmware may omit the ID: never start an idle song then;
+					// an active edition still requires both matching SDK routes.
+					if digest == "" || digest != lastTitleRequest {
+						lastTitleRequest = digest
+						if store := art.library.Load(); store != nil {
+							if names := store.names.Load(); names != nil {
+								req.edition = names.preferred(e.Transcript, digest)
+								if digest != "" && art.replacement.Load() == nil {
+									req.song = names.match(e.Transcript)
+								}
+							}
+						}
+						art.lastSpeech.Store(req)
+					}
+				} else {
+					art.lastSpeech.Store(req)
+				}
+			}
+			if intent != "" && art.replacement.Load() != nil {
+				log.Printf("Full Music: replacement control: action=%s local=%t", intent, local)
+			}
+			// Play, previous and restart belong to the native queue. A new native
+			// selection makes the replacement yield without sending a second command.
+			// A spotter hit alone does not mean the firmware will start the next
+			// song. Keep playing until a voice request or a new native directive.
+			if intent == "next" && !local {
+				radio := art.radioControl.Load()
+				if radio == nil || !radio.claim(ctx, l, e.Phase, e.RequestID, e.Transcript) {
+					interrupts.Add(1)
+				}
+			} else if intent == "stop" {
+				interrupts.Add(1)
+			}
+		}
 		if err == nil && e.Phase == "idle" {
 			idleUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
 		} else {
 			idleUntil.Store(0)
+		}
+		// Do not queue recognizer partials ahead of a cancellable final phrase.
+		if err == nil && e.Phase != "" && e.Phase != "idle" && e.Phase != "unknown" {
+			continue
 		}
 		delay := 100 * time.Millisecond
 		if err != nil {
@@ -77,10 +147,40 @@ func observeSpeech(ctx context.Context, l luna, idleUntil *atomic.Int64) {
 		}
 	}
 }
-func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
-	if rgb == [3]float64{} {
-		rgb = [3]float64{.22, .22, .27}
+func (o output) artworkRGB(rgb [3]float64) [3]float64 {
+	if !o.usesArtworkAccents() {
+		if rgb == [3]float64{} {
+			rgb = [3]float64{.22, .22, .27}
+		}
+		if peak := max(rgb[0], rgb[1], rgb[2]); peak > 0 && peak < .60 {
+			for i := range rgb {
+				rgb[i] *= .60 / peak
+			}
+		}
+	} else if o.model == "plum" || o.model == "yandexplum" {
+		// Measured Lite 2 white balance. Scale all channels together at the
+		// top end so bright pulses do not clip red and change the hue.
+		rgb = [3]float64{rgb[0] * 1.5, rgb[1] * .5, rgb[2] * .71}
+		peak := max(1, rgb[0], rgb[1], rgb[2])
+		for i := range rgb {
+			rgb[i] /= peak
+		}
 	}
+	return rgb
+}
+
+func (o output) coverFrame(rgb [3]float64, brightness int) []string {
+	color := lightHex(o.artworkRGB(rgb), float64(brightness)/100)
+	colors := make([]string, o.count)
+	for i := range colors {
+		colors[i] = color
+	}
+	return colors
+}
+
+func (o output) frame(rgb [3]float64, s *spectrum, animated bool) []string {
+	rgb = o.artworkRGB(rgb)
+	count := o.count
 	levels := [3]float64{s.history[0], math.Max(s.history[1], s.history[2]), s.history[3]}
 	out := make([]string, count)
 	for i := range out {
@@ -88,60 +188,109 @@ func frame(rgb [3]float64, s *spectrum, animated bool, count int) []string {
 		if animated {
 			brightness = .09 + .9*math.Pow(levels[i*3/count], 1.3)
 		}
-		out[i] = fmt.Sprintf("#%02x%02x%02x", int(rgb[0]*255*brightness), int(rgb[1]*255*brightness), int(rgb[2]*255*brightness))
+		r := int(min(255, rgb[0]*255*brightness))
+		g := int(min(255, rgb[1]*255*brightness))
+		b := int(min(255, rgb[2]*255*brightness))
+		out[i] = fmt.Sprintf("#%02x%02x%02x", r, g, b)
 	}
 	return out
 }
-func run(ctx context.Context, l luna, lights output, mix playbackMix) {
-	var art nativeArtwork
-	go art.watch(ctx)
-	var idleUntil atomic.Int64
-	go observeSpeech(ctx, l, &idleUntil)
-	var spectrum spectrum
-	var envelope float64
-	owned := false
+
+// Discovery must not block speech or the display, even on an audio-only
+// profile. The single discovery worker becomes the playback worker on success.
+func runMedia(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64, ready chan<- mediaCapabilities) {
+	if mediaTool() == "" {
+		log.Print("Full Music: light only (no Luna media interface)")
+		return
+	}
+	for delay := time.Second; ctx.Err() == nil; delay = min(30*time.Second, 2*delay) {
+		caps := getMediaCapabilities(ctx)
+		if caps.API == 1 {
+			ready <- caps
+			if caps.Decode && caps.Output && fullMusicEnabled() {
+				runFullMusic(ctx, art, interrupts, caps.PCM)
+			} else {
+				log.Print("Full Music: light only (replacement disabled or unsupported)")
+			}
+			return
+		}
+		if ctx.Err() == nil {
+			log.Printf("Full Music: light only; retrying media discovery in %v", delay)
+		}
+		if !waitFor(ctx, delay) {
+			return
+		}
+	}
+}
+
+func run(ctx context.Context, l luna) {
+	art := nativeArtwork{volumeAPI: l}
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	idleUntil := &art.speechIdleUntil
+	var interrupts atomic.Uint64
+	workers.Add(1)
+	go func() { defer workers.Done(); observeSpeech(ctx, l, idleUntil, &interrupts, &art) }()
+	ready := make(chan mediaCapabilities, 1)
+	workers.Add(1)
+	go func() { defer workers.Done(); runMedia(ctx, &art, &interrupts, ready) }()
+	lights, err := deviceOutput(ctx, l)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Music Light:", err)
+		lights.count = 0
+	}
+	var mix playbackMix
+	if conf, err := os.ReadFile("/etc/asound.conf"); err == nil {
+		mix, err = configuredPlaybackMix(lights.model, string(conf))
+		if err != nil && lights.model == "mango" {
+			log.Printf("Music Light: spectrum unavailable: %v", err)
+		}
+	}
+	state := os.Getenv("LUNA_PLUGIN_STATE")
+	panel := newLightPanel(state, lights, mix.pcm != "")
+	if state != "" {
+		if stop, err := panel.listen(lightwire.Socket(state)); err != nil {
+			log.Printf("Full Music: light settings unavailable: %v", err)
+		} else {
+			defer stop()
+		}
+	}
+	if lights.count == 0 {
+		<-ctx.Done()
+		return
+	}
+	art.mangoBuffer.Store(lights.model == "mango")
+	if lights.fb != nil {
+		defer lights.fb.Close()
+	}
+	workers.Add(1)
+	go func() { defer workers.Done(); art.watch(ctx, lights.usesArtworkAccents()) }()
+	show := lightShow{out: lights, art: &art, mix: mix, receiver: newColorMusicVisualizer(), lock: airplayLockPath}
+	defer show.release(context.Background())
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
-	defer func() {
-		if owned && (lights.fb != nil || time.Now().UnixNano() < idleUntil.Load()) {
-			_ = lights.off(context.Background())
-		}
-	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case caps := <-ready:
+			if lights.fb != nil {
+				art.nativeMusic.Store(caps.Native)
+				if caps.Palette {
+					show.palette = &stationPalette{}
+					defer show.palette.close()
+				}
+			}
 		case <-tick.C:
-			rgb := art.color.Load()
-			if idleUntil.Load() <= time.Now().UnixNano() {
-				if lights.fb != nil && owned && lights.off(ctx) != nil {
-					continue
-				}
-				owned = false
-				continue
-			}
-			if rgb == nil || !mix.stockPlayerAlone() {
-				if owned {
-					if err := lights.off(ctx); err == nil {
-						owned = false
-					}
-				}
-				continue
-			}
-			animated := mix.sample(&spectrum, &envelope)
-			if time.Now().UnixNano() >= idleUntil.Load() {
-				if lights.fb != nil && owned && lights.off(ctx) != nil {
-					continue
-				}
-				owned = false
-				continue
-			}
-			if err := lights.draw(ctx, frame(*rgb, &spectrum, animated, lights.count)); err == nil {
-				owned = true
-			}
+			panel.state.Store(show.tick(ctx, panel.current.Load()))
 		}
 	}
 }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -150,23 +299,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Start this plugin through Luna")
 		os.Exit(1)
 	}
-	lights, err := deviceOutput(ctx, l)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	if path := mediaTool(); path != "" {
+		limited, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = exec.CommandContext(limited, path, "recover").Run()
+		cancel()
 	}
-	if lights.fb != nil {
-		defer lights.fb.Close()
-	}
-	conf, err := os.ReadFile("/etc/asound.conf")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "cannot read ALSA configuration")
-		return
-	}
-	mix, err := parsePlaybackMix(string(conf))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return
-	}
-	run(ctx, l, lights, mix)
+	run(ctx, l)
 }

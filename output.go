@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type output struct {
+	model string
 	l     luna
 	path  string
 	count int
@@ -19,12 +21,23 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 		Model    string
 		Features []string
 	}
-	if err := l.request(ctx, "GET", "/device", nil, &d); err != nil {
-		return output{}, err
+	// Luna autostarts services before the local HTTP listener is always ready.
+	// The audio worker is already running independently of this discovery.
+	for {
+		if err := l.request(ctx, "GET", "/device", nil, &d); err == nil {
+			break
+		}
+		if !waitFor(ctx, time.Second) {
+			return output{}, ctx.Err()
+		}
+	}
+	switch d.Model {
+	case "orion", "pickle", "saturn", "yandexstation", "jbl_link_music":
+		return output{model: d.Model}, fmt.Errorf("audio-only model %s", d.Model)
 	}
 	if d.Model == "yandexstation_2" {
 		fb, err := openStation2LED()
-		return output{l: l, count: station2LEDs, fb: fb}, err
+		return output{model: d.Model, l: l, count: station2LEDs, fb: fb}, err
 	}
 	for _, zone := range []string{"ring", "logo"} {
 		prefix := "led." + zone + "."
@@ -40,11 +53,17 @@ func deviceOutput(ctx context.Context, l luna) (output, error) {
 			}
 		}
 		if rgb && count > 0 {
-			return output{l: l, path: "/led/" + zone, count: count}, nil
+			return output{model: d.Model, l: l, path: "/led/" + zone, count: count}, nil
 		}
 	}
-	return output{}, fmt.Errorf("no supported RGB ring or logo")
+	return output{model: d.Model}, fmt.Errorf("no supported RGB ring or logo")
 }
+
+// Other profiles retain their original dominant-colour and brightness policy.
+func (o output) usesArtworkAccents() bool {
+	return o.model == "yandexmini_2" || o.model == "yandexplum" || o.model == "plum" || o.model == "yandexstation_2"
+}
+
 func (o output) draw(ctx context.Context, colors []string) error {
 	if o.fb != nil {
 		return o.fb.Colors(ctx, colors)
